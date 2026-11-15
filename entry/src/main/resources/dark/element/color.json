@@ -1,0 +1,18 @@
+{
+  "color": [
+    { "name": "canvas", "value": "#101826" },
+    { "name": "surface", "value": "#182337" },
+    { "name": "field", "value": "#243249" },
+    { "name": "line", "value": "#445570" },
+    { "name": "ink", "value": "#EDF3FD" },
+    { "name": "muted", "value": "#BAC8DC" },
+    { "name": "header", "value": "#172E55" },
+    { "name": "header_ink", "value": "#FFFFFF" },
+    { "name": "header_hint", "value": "#D3E2F7" },
+    { "name": "accent", "value": "#AAC9FF" },
+    { "name": "on_accent", "value": "#102447" },
+    { "name": "scheduled_surface", "value": "#203C38" },
+    { "name": "warning_surface", "value": "#402A27" },
+    { "name": "danger", "value": "#FFB4A8" }
+  ]
+}

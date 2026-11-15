@@ -1,0 +1,10 @@
+/.hvigor/
+/.idea/
+/build/
+/**/build/
+/**/oh_modules/
+/local.properties
+/.preview/
+*.p12
+*.p7b
+*.cer
