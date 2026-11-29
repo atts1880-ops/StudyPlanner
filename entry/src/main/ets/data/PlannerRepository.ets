@@ -1,7 +1,7 @@
 import type { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
-import { RecordKind, UnscheduledReason } from '../model/PlannerModels';
-import type { Availability, Course, PlanResult, PlannerSnapshot, Priority, ScheduledTask, Task,
+import { RecordKind, TaskCategory, UnscheduledReason } from '../model/PlannerModels';
+import type { ActiveFocus, Availability, Course, FocusSegment, PlanResult, PlannerSnapshot, Priority, ScheduledTask, Task,
   UnscheduledTask } from '../model/PlannerModels';
 
 const SCHEMA: string[] = [
@@ -28,8 +28,36 @@ const SCHEMA: string[] = [
     CHECK ((reason = '' AND start_minute IS NOT NULL AND end_minute IS NOT NULL AND end_minute > start_minute)
         OR (reason IN ('overdue', 'no_continuous_slot') AND start_minute IS NULL AND end_minute IS NULL))
   )`,
-  'INSERT OR IGNORE INTO planner_state (id, input_revision) VALUES (1, 0)'
+  'INSERT OR IGNORE INTO planner_state (id, input_revision) VALUES (1, 0)',
+  `CREATE TABLE IF NOT EXISTS focus_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES tasks(id),
+    started_at INTEGER NOT NULL, initial_remaining INTEGER NOT NULL CHECK (initial_remaining BETWEEN 1 AND 1440),
+    active_slot INTEGER UNIQUE CHECK (active_slot = 1), finished_at INTEGER,
+    CHECK ((active_slot IS NULL) = (finished_at IS NOT NULL))
+  )`,
+  `CREATE TABLE IF NOT EXISTS focus_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL REFERENCES focus_sessions(id),
+    start_ms INTEGER NOT NULL, end_ms INTEGER CHECK (end_ms >= start_ms)
+  )`,
+  'CREATE TABLE IF NOT EXISTS imported_course_sets (set_key TEXT PRIMARY KEY NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS focus_segments_by_session ON focus_segments (session_id, start_ms)',
+  'CREATE UNIQUE INDEX IF NOT EXISTS focus_single_open_segment ON focus_segments (session_id) WHERE end_ms IS NULL'
 ];
+
+const COURSE_COLUMNS: string[] = [
+  "teacher TEXT NOT NULL DEFAULT ''",
+  'color_index INTEGER NOT NULL DEFAULT 0 CHECK (color_index BETWEEN 0 AND 7)'
+];
+
+const TASK_COLUMNS: string[] = [
+  'category INTEGER NOT NULL DEFAULT 0 CHECK (category BETWEEN 0 AND 2)',
+  'remaining_minutes INTEGER CHECK (remaining_minutes BETWEEN 0 AND 1440)',
+  'completed_at INTEGER',
+  'archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))',
+  'color_index INTEGER NOT NULL DEFAULT 0 CHECK (color_index BETWEEN 0 AND 7)'
+];
+
+const BUMP_REVISION = 'UPDATE planner_state SET input_revision = input_revision + 1 WHERE id = 1';
 
 interface PlanState {
   inputRevision: number;
@@ -38,6 +66,9 @@ interface PlanState {
 }
 
 export class PlannerRepository {
+  // ArkData's beginTransaction/commit operate on the store. Keep async readers and writers
+  // on this process in order, including repeated actions and a reopened repository.
+  private static pending: Promise<void> = Promise.resolve();
   private store: relationalStore.RdbStore;
 
   private constructor(store: relationalStore.RdbStore) {
@@ -49,57 +80,154 @@ export class PlannerRepository {
       name: 'study_planner.db',
       securityLevel: relationalStore.SecurityLevel.S1
     });
-    for (const sql of SCHEMA) {
-      await store.executeSql(sql);
-    }
-    return new PlannerRepository(store);
+    const repository = new PlannerRepository(store);
+    await repository.transaction(async (): Promise<void> => {
+      for (const sql of SCHEMA) {
+        await store.executeSql(sql);
+      }
+      const courseColumns = await repository.readRows<string>('PRAGMA table_info(courses)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      for (const definition of COURSE_COLUMNS) {
+        if (!courseColumns.includes(definition.split(' ')[0])) {
+          await store.executeSql('ALTER TABLE courses ADD COLUMN ' + definition);
+        }
+      }
+      const columns = await repository.readRows<string>('PRAGMA table_info(tasks)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      for (const definition of TASK_COLUMNS) {
+        if (!columns.includes(definition.split(' ')[0])) {
+          await store.executeSql('ALTER TABLE tasks ADD COLUMN ' + definition);
+        }
+      }
+    });
+    return repository;
   }
 
   async load(): Promise<PlannerSnapshot> {
+    return PlannerRepository.enqueue<PlannerSnapshot>(() => this.readSnapshot());
+  }
+
+  private async readSnapshot(): Promise<PlannerSnapshot> {
     const courses = await this.readRows<Course>(
-      'SELECT id, name, location, start_minute, end_minute FROM courses ORDER BY start_minute, id',
+      'SELECT id, name, location, start_minute, end_minute, teacher, color_index FROM courses ORDER BY start_minute, id',
       (row: relationalStore.ResultSet): Course => ({
         id: row.getLong(0), name: row.getString(1), location: row.getString(2),
-        start: row.getLong(3), end: row.getLong(4)
+        start: row.getLong(3), end: row.getLong(4), teacher: row.getString(5), colorIndex: row.getLong(6)
       })
     );
-    const tasks = await this.readRows<Task>(
-      'SELECT id, name, deadline, duration, priority FROM tasks ORDER BY deadline, priority DESC, id',
-      (row: relationalStore.ResultSet): Task => ({
-        id: row.getLong(0), name: row.getString(1), deadline: row.getLong(2),
-        durationMinutes: row.getLong(3), priority: row.getLong(4) as Priority
-      })
-    );
+    const tasks = await this.readTasks(false);
+    const archivedTasks = await this.readTasks(true);
     const availability = await this.readRows<Availability>(
       'SELECT id, start_minute, end_minute FROM availability ORDER BY start_minute, id',
       (row: relationalStore.ResultSet): Availability => ({ id: row.getLong(0), start: row.getLong(1), end: row.getLong(2) })
     );
     const state = await this.readState();
     const plan = state.weekStart === null ? null : await this.readPlan(state.weekStart);
+    const activeFocus = await this.readActive();
+    const focusSegments = await this.readRows<FocusSegment>(
+      `SELECT s.session_id, f.task_id, s.start_ms, s.end_ms FROM focus_segments s
+        JOIN focus_sessions f ON f.id = s.session_id ORDER BY s.start_ms, s.id`,
+      (row: relationalStore.ResultSet): FocusSegment => ({
+        sessionId: row.getLong(0), taskId: row.getLong(1), startMs: row.getLong(2),
+        endMs: row.isColumnNull(3) ? null : row.getLong(3)
+      }));
     return {
-      courses: courses, tasks: tasks, availability: availability,
+      courses: courses, tasks: tasks, archivedTasks: archivedTasks, availability: availability,
+      activeFocus: activeFocus, focusSegments: focusSegments,
       inputRevision: state.inputRevision, planRevision: state.planRevision, plan: plan
     };
+  }
+
+  private async readTasks(archived: boolean): Promise<Task[]> {
+    return this.readRows<Task>(
+      `SELECT id, name, deadline, duration, priority, category, COALESCE(remaining_minutes, duration), completed_at, color_index
+        FROM tasks WHERE archived = ? ORDER BY deadline, priority DESC, id`,
+      (row: relationalStore.ResultSet): Task => ({
+        id: row.getLong(0), name: row.getString(1), deadline: row.getLong(2), durationMinutes: row.getLong(3),
+        priority: row.getLong(4) as Priority, category: row.getLong(5) as TaskCategory, remainingMinutes: row.getLong(6),
+        completedAt: row.isColumnNull(7) ? null : row.getLong(7), colorIndex: row.getLong(8)
+      }), [archived ? 1 : 0]);
   }
 
   async saveCourse(course: Course): Promise<void> {
     const values: relationalStore.ValueType[] = [course.name, course.location, course.start, course.end];
     if (course.id === 0) {
-      await this.writeInput('INSERT INTO courses (name, location, start_minute, end_minute) VALUES (?, ?, ?, ?)', values);
+      await this.writeInput(`INSERT INTO courses (name, location, start_minute, end_minute, teacher, color_index)
+        VALUES (?, ?, ?, ?, ?, ?)`, values.concat([course.teacher ?? '', course.colorIndex ?? 0]));
     } else {
-      values.push(course.id);
-      await this.writeInput('UPDATE courses SET name = ?, location = ?, start_minute = ?, end_minute = ? WHERE id = ?', values);
+      await this.writeInput(`UPDATE courses SET name = ?, location = ?, start_minute = ?, end_minute = ?,
+        teacher = COALESCE(?, teacher), color_index = COALESCE(?, color_index) WHERE id = ?`,
+        values.concat([course.teacher ?? null, course.colorIndex ?? null, course.id]));
     }
   }
 
+  async importCoursesOnce(setKey: string, courses: Course[]): Promise<number> {
+    return this.transaction<number>(async (): Promise<number> => {
+      const imported = await this.readRows<string>('SELECT set_key FROM imported_course_sets WHERE set_key = ?',
+        (row: relationalStore.ResultSet): string => row.getString(0), [setKey]);
+      if (imported.length > 0) {
+        return -1;
+      }
+      let added = 0;
+      let changed = false;
+      for (const course of courses) {
+        if (course.name.trim() === '' || !Number.isInteger(course.start) ||
+          !Number.isInteger(course.end) || course.end <= course.start) {
+          throw new Error('课表中存在无效课程。');
+        }
+        const existing = await this.readRows<number>(
+          'SELECT id FROM courses WHERE name = ? AND start_minute = ? AND end_minute = ?',
+          (row: relationalStore.ResultSet): number => row.getLong(0), [course.name, course.start, course.end]);
+        if (existing.length === 0) {
+          await this.store.executeSql(`INSERT INTO courses (name, location, start_minute, end_minute, teacher, color_index)
+            VALUES (?, ?, ?, ?, ?, ?)`, [course.name, course.location, course.start, course.end,
+            course.teacher ?? '', course.colorIndex ?? 0]);
+          added++;
+          changed = true;
+        } else if (course.teacher !== undefined && course.teacher !== '') {
+          // Previously hand-entered rows may have a custom location or colour. Fill only the empty teacher.
+          await this.store.executeSql("UPDATE courses SET teacher = ? WHERE id = ? AND teacher = ''",
+            [course.teacher, existing[0]]);
+          changed = true;
+        }
+      }
+      await this.store.executeSql('INSERT INTO imported_course_sets (set_key) VALUES (?)', [setKey]);
+      if (changed) {
+        await this.store.executeSql(BUMP_REVISION);
+      }
+      return added;
+    });
+  }
+
   async saveTask(task: Task): Promise<void> {
-    const values: relationalStore.ValueType[] = [task.name, task.deadline, task.durationMinutes, task.priority];
-    if (task.id === 0) {
-      await this.writeInput('INSERT INTO tasks (name, deadline, duration, priority) VALUES (?, ?, ?, ?)', values);
-    } else {
-      values.push(task.id);
-      await this.writeInput('UPDATE tasks SET name = ?, deadline = ?, duration = ?, priority = ? WHERE id = ?', values);
+    if (task.colorIndex !== undefined && (!Number.isInteger(task.colorIndex) || task.colorIndex < 0 || task.colorIndex > 7)) {
+      throw new Error('请选择有效的卡片颜色。');
     }
+    if (task.remainingMinutes !== undefined && (!Number.isInteger(task.remainingMinutes) || task.remainingMinutes < 0 ||
+      task.remainingMinutes > 1440)) {
+      throw new Error('剩余耗时必须是 1～1440 的整数。');
+    }
+    if (task.id === 0) {
+      if (task.remainingMinutes === 0) {
+        throw new Error('新任务的剩余耗时至少为 1 分钟。');
+      }
+      await this.writeInput(`INSERT INTO tasks (name, deadline, duration, priority, category, remaining_minutes, color_index)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`, [task.name, task.deadline, task.durationMinutes, task.priority,
+        task.category ?? TaskCategory.Unclassified, task.remainingMinutes ?? task.durationMinutes, task.colorIndex ?? 0]);
+      return;
+    }
+    await this.transaction(async (): Promise<void> => {
+      const completed = await this.guardTask(task.id);
+      if (!completed && task.remainingMinutes === 0) {
+        throw new Error('待完成任务的剩余耗时至少为 1 分钟。');
+      }
+      await this.store.executeSql(`UPDATE tasks SET name = ?, deadline = ?, duration = ?, priority = ?,
+        category = COALESCE(?, category), color_index = COALESCE(?, color_index), remaining_minutes = CASE WHEN completed_at IS NOT NULL THEN 0
+          ELSE COALESCE(?, CASE WHEN remaining_minutes = duration THEN ? ELSE remaining_minutes END, ?) END
+        WHERE id = ? AND archived = 0`, [task.name, task.deadline, task.durationMinutes, task.priority,
+        task.category ?? null, task.colorIndex ?? null, task.remainingMinutes ?? null, task.durationMinutes, task.durationMinutes, task.id]);
+      await this.store.executeSql(BUMP_REVISION);
+    });
   }
 
   async saveAvailability(availability: Availability): Promise<void> {
@@ -116,18 +244,20 @@ export class PlannerRepository {
     if (kind === RecordKind.Course) {
       await this.writeInput('DELETE FROM courses WHERE id = ?', [id]);
     } else if (kind === RecordKind.Task) {
-      await this.writeInput('DELETE FROM tasks WHERE id = ?', [id]);
+      await this.transaction(async (): Promise<void> => {
+        await this.guardTask(id);
+        await this.store.executeSql('UPDATE tasks SET archived = 1 WHERE id = ?', [id]);
+        await this.store.executeSql(BUMP_REVISION);
+      });
     } else {
       await this.writeInput('DELETE FROM availability WHERE id = ?', [id]);
     }
   }
 
   async savePlan(plan: PlanResult, expectedRevision: number): Promise<boolean> {
-    this.store.beginTransaction();
-    try {
+    return this.transaction<boolean>(async (): Promise<boolean> => {
       const state = await this.readState();
       if (state.inputRevision !== expectedRevision) {
-        this.store.commit();
         return false;
       }
 
@@ -145,24 +275,152 @@ export class PlannerRepository {
       }
       await this.store.executeSql('UPDATE planner_state SET plan_week = ?, plan_revision = ? WHERE id = 1',
         [plan.weekStart, expectedRevision]);
-      this.store.commit();
       return true;
-    } catch (error) {
-      this.store.rollBack();
-      throw error as Error;
+    });
+  }
+
+  async completeTask(taskId: number, nowMs: number): Promise<void> {
+    await this.transaction(async (): Promise<void> => {
+      if (await this.guardTask(taskId)) {
+        return;
+      }
+      await this.store.executeSql('UPDATE tasks SET completed_at = ?, remaining_minutes = 0 WHERE id = ?',
+        [nowMs, taskId]);
+      await this.store.executeSql(BUMP_REVISION);
+    });
+  }
+
+  async startFocus(taskId: number, nowMs: number): Promise<void> {
+    await this.transaction(async (): Promise<void> => {
+      const active = await this.readActive();
+      if (active !== null) {
+        if (active.taskId === taskId) {
+          return;
+        }
+        throw new Error('请先结束当前专注，再切换任务。');
+      }
+      const remaining = await this.readRows<number>(
+        'SELECT COALESCE(remaining_minutes, duration) FROM tasks WHERE id = ? AND archived = 0 AND completed_at IS NULL',
+        (row: relationalStore.ResultSet): number => row.getLong(0), [taskId]);
+      if (remaining.length === 0) {
+        throw new Error('请选择一项待完成的任务。');
+      }
+      await this.store.executeSql(`INSERT INTO focus_sessions (task_id, started_at, initial_remaining, active_slot)
+        VALUES (?, ?, ?, 1)`, [taskId, nowMs, remaining[0]]);
+      await this.store.executeSql(`INSERT INTO focus_segments (session_id, start_ms)
+        SELECT id, ? FROM focus_sessions WHERE active_slot = 1`, [nowMs]);
+    });
+  }
+
+  async pauseFocus(sessionId: number, nowMs: number): Promise<void> {
+    await this.transaction(async (): Promise<void> => {
+      const active = await this.requireActive(sessionId);
+      if (!active.paused) {
+        await this.closeSegment(sessionId, nowMs);
+      }
+    });
+  }
+
+  async resumeFocus(sessionId: number, nowMs: number): Promise<void> {
+    await this.transaction(async (): Promise<void> => {
+      const active = await this.requireActive(sessionId);
+      if (active.paused) {
+        await this.store.executeSql(`INSERT INTO focus_segments (session_id, start_ms)
+          SELECT ?, MAX(?, COALESCE(MAX(end_ms), ?)) FROM focus_segments WHERE session_id = ?`,
+          [sessionId, nowMs, nowMs, sessionId]);
+      }
+    });
+  }
+
+  async finishFocus(sessionId: number, nowMs: number, remainingMinutes: number): Promise<void> {
+    if (!Number.isInteger(remainingMinutes) || remainingMinutes < 0 || remainingMinutes > 1440) {
+      throw new Error('剩余耗时必须是 0～1440 的整数。');
     }
+    await this.transaction(async (): Promise<void> => {
+      const active = await this.readActive();
+      if (active === null || active.id !== sessionId) {
+        const finished = await this.readRows<number>(
+          'SELECT id FROM focus_sessions WHERE id = ? AND finished_at IS NOT NULL',
+          (row: relationalStore.ResultSet): number => row.getLong(0), [sessionId]);
+        if (finished.length > 0) {
+          return;
+        }
+        throw new Error('本次专注记录不存在。');
+      }
+      await this.closeSegment(sessionId, nowMs);
+      await this.store.executeSql('UPDATE focus_sessions SET active_slot = NULL, finished_at = ? WHERE id = ?',
+        [nowMs, sessionId]);
+      await this.store.executeSql('UPDATE tasks SET remaining_minutes = ?, completed_at = ? WHERE id = ?',
+        [remainingMinutes, remainingMinutes === 0 ? nowMs : null, active.taskId]);
+      if (remainingMinutes !== active.initialRemaining) {
+        await this.store.executeSql(BUMP_REVISION);
+      }
+    });
+  }
+
+  private async closeSegment(sessionId: number, nowMs: number): Promise<void> {
+    await this.store.executeSql(`UPDATE focus_segments SET end_ms = MAX(start_ms, ?)
+      WHERE session_id = ? AND end_ms IS NULL`, [nowMs, sessionId]);
+  }
+
+  private async readActive(): Promise<ActiveFocus | null> {
+    const rows = await this.readRows<ActiveFocus>(
+      `SELECT f.id, f.task_id, f.started_at, f.initial_remaining,
+        NOT EXISTS (SELECT 1 FROM focus_segments s WHERE s.session_id = f.id AND s.end_ms IS NULL)
+        FROM focus_sessions f WHERE f.active_slot = 1`,
+      (row: relationalStore.ResultSet): ActiveFocus => ({
+        id: row.getLong(0), taskId: row.getLong(1), startedAt: row.getLong(2),
+        initialRemaining: row.getLong(3), paused: row.getLong(4) !== 0
+      }));
+    return rows.length === 0 ? null : rows[0];
+  }
+
+  private async requireActive(sessionId: number): Promise<ActiveFocus> {
+    const active = await this.readActive();
+    if (active === null || active.id !== sessionId) {
+      throw new Error('本次专注已结束。');
+    }
+    return active;
+  }
+
+  private async guardTask(taskId: number): Promise<boolean> {
+    const active = await this.readActive();
+    if (active !== null && active.taskId === taskId) {
+      throw new Error('请先结束该任务的专注，再修改任务。');
+    }
+    const rows = await this.readRows<number>('SELECT completed_at IS NOT NULL FROM tasks WHERE id = ? AND archived = 0',
+      (row: relationalStore.ResultSet): number => row.getLong(0), [taskId]);
+    if (rows.length === 0) {
+      throw new Error('任务已删除。');
+    }
+    return rows[0] !== 0;
   }
 
   private async writeInput(sql: string, values: relationalStore.ValueType[]): Promise<void> {
-    this.store.beginTransaction();
-    try {
+    await this.transaction(async (): Promise<void> => {
       await this.store.executeSql(sql, values);
-      await this.store.executeSql('UPDATE planner_state SET input_revision = input_revision + 1 WHERE id = 1');
-      this.store.commit();
-    } catch (error) {
-      this.store.rollBack();
-      throw error as Error;
-    }
+      await this.store.executeSql(BUMP_REVISION);
+    });
+  }
+
+  private static enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const result = PlannerRepository.pending.then(work);
+    PlannerRepository.pending = result.then((): void => {}, (): void => {});
+    return result;
+  }
+
+  private async transaction<T>(work: () => Promise<T>): Promise<T> {
+    return PlannerRepository.enqueue<T>(async (): Promise<T> => {
+      this.store.beginTransaction();
+      try {
+        const result = await work();
+        this.store.commit();
+        return result;
+      } catch (error) {
+        this.store.rollBack();
+        throw error as Error;
+      }
+    });
   }
 
   private async readState(): Promise<PlanState> {
@@ -198,8 +456,9 @@ export class PlannerRepository {
     return { weekStart: weekStart, scheduled: scheduled, unscheduled: unscheduled };
   }
 
-  private async readRows<T>(sql: string, read: (row: relationalStore.ResultSet) => T): Promise<T[]> {
-    const cursor = await this.store.querySql(sql);
+  private async readRows<T>(sql: string, read: (row: relationalStore.ResultSet) => T,
+    values: relationalStore.ValueType[] = []): Promise<T[]> {
+    const cursor = await this.store.querySql(sql, values);
     const rows: T[] = [];
     try {
       while (cursor.goToNextRow()) {

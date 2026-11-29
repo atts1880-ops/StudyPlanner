@@ -23,6 +23,7 @@ export struct PlannerField {
         .constraintSize({ minHeight: 48 })
         .width('100%')
         .enabled(!this.locked)
+        .onSubmit((): void => this.getUIContext().getFocusController().clearFocus())
         .onChange((value: string): void => this.onValueChange(value))
       if (this.error !== '') {
         Text(this.error).fontSize(13).fontColor($r('app.color.danger'))

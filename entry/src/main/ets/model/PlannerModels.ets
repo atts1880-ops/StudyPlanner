@@ -7,6 +7,8 @@ export interface Course extends TimeRange {
   id: number;
   name: string;
   location: string;
+  teacher?: string;
+  colorIndex?: number;
 }
 
 export interface Availability extends TimeRange {
@@ -19,12 +21,38 @@ export enum Priority {
   High = 3
 }
 
+export enum TaskCategory {
+  Unclassified = 0,
+  Assignment = 1,
+  Review = 2
+}
+
 export interface Task {
   id: number;
   name: string;
   deadline: number;
   durationMinutes: number;
   priority: Priority;
+  category?: TaskCategory;
+  remainingMinutes?: number;
+  completedAt?: number | null;
+  colorIndex?: number;
+}
+
+// Calendar and plan fields use Unix minutes. Focus and completion timestamps use Unix milliseconds.
+export interface ActiveFocus {
+  id: number;
+  taskId: number;
+  startedAt: number;
+  paused: boolean;
+  initialRemaining: number;
+}
+
+export interface FocusSegment {
+  sessionId: number;
+  taskId: number;
+  startMs: number;
+  endMs: number | null;
 }
 
 export interface ScheduledTask extends TimeRange {
@@ -54,6 +82,9 @@ export interface PlanResult {
 export interface PlannerSnapshot {
   courses: Course[];
   tasks: Task[];
+  archivedTasks: Task[];
+  activeFocus: ActiveFocus | null;
+  focusSegments: FocusSegment[];
   availability: Availability[];
   inputRevision: number;
   planRevision: number;

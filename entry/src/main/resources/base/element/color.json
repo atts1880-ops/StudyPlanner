@@ -1,18 +1,156 @@
 {
   "color": [
-    { "name": "canvas", "value": "#F4F6FB" },
-    { "name": "surface", "value": "#FFFFFF" },
-    { "name": "field", "value": "#EEF2F8" },
-    { "name": "line", "value": "#D1DBE9" },
-    { "name": "ink", "value": "#16243A" },
-    { "name": "muted", "value": "#4A5B70" },
-    { "name": "header", "value": "#152E59" },
-    { "name": "header_ink", "value": "#FFFFFF" },
-    { "name": "header_hint", "value": "#D3E2F7" },
-    { "name": "accent", "value": "#23498B" },
-    { "name": "on_accent", "value": "#FFFFFF" },
-    { "name": "scheduled_surface", "value": "#E7F3EE" },
-    { "name": "warning_surface", "value": "#FFF0E7" },
-    { "name": "danger", "value": "#962F24" }
+    {
+      "name": "canvas",
+      "value": "#F5F8FB"
+    },
+    {
+      "name": "surface",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "field",
+      "value": "#EDF3F8"
+    },
+    {
+      "name": "line",
+      "value": "#DEE7EE"
+    },
+    {
+      "name": "ink",
+      "value": "#1D3041"
+    },
+    {
+      "name": "muted",
+      "value": "#566B7C"
+    },
+    {
+      "name": "header",
+      "value": "#103B62"
+    },
+    {
+      "name": "header_ink",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "header_hint",
+      "value": "#D3E2F7"
+    },
+    {
+      "name": "accent",
+      "value": "#245985"
+    },
+    {
+      "name": "on_accent",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "scheduled_surface",
+      "value": "#EAF5F1"
+    },
+    {
+      "name": "warning_surface",
+      "value": "#FFF3EB"
+    },
+    {
+      "name": "danger",
+      "value": "#963B29"
+    },
+    {
+      "name": "hero_end",
+      "value": "#24598B"
+    },
+    {
+      "name": "course_0",
+      "value": "#CDE4FF"
+    },
+    {
+      "name": "course_1",
+      "value": "#C9EADF"
+    },
+    {
+      "name": "course_2",
+      "value": "#F7E5B6"
+    },
+    {
+      "name": "course_3",
+      "value": "#F5D2CA"
+    },
+    {
+      "name": "course_4",
+      "value": "#E0D5FA"
+    },
+    {
+      "name": "course_5",
+      "value": "#C7EAF0"
+    },
+    {
+      "name": "course_6",
+      "value": "#F3D3E4"
+    },
+    {
+      "name": "course_7",
+      "value": "#D3E9CB"
+    },
+    {
+      "name": "sidebar_surface",
+      "value": "#103B62"
+    },
+    {
+      "name": "sidebar_ink",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "sidebar_muted",
+      "value": "#D3E2F7"
+    },
+    {
+      "name": "sidebar_selected",
+      "value": "#24598B"
+    },
+    {
+      "name": "sidebar_accent",
+      "value": "#ADCFFF"
+    },
+    {
+      "name": "sidebar_line",
+      "value": "#486D91"
+    },
+    {
+      "name": "drawer_scrim",
+      "value": "#66000000"
+    },
+    {
+      "name": "task_accent_0",
+      "value": "#3478B8"
+    },
+    {
+      "name": "task_accent_1",
+      "value": "#267B6B"
+    },
+    {
+      "name": "task_accent_2",
+      "value": "#95630E"
+    },
+    {
+      "name": "task_accent_3",
+      "value": "#B45143"
+    },
+    {
+      "name": "task_accent_4",
+      "value": "#8054AC"
+    },
+    {
+      "name": "task_accent_5",
+      "value": "#237D91"
+    },
+    {
+      "name": "task_accent_6",
+      "value": "#AA487E"
+    },
+    {
+      "name": "task_accent_7",
+      "value": "#467B5B"
+    }
   ]
 }

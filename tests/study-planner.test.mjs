@@ -34,10 +34,12 @@ registerHooks({
 });
 
 const { generatePlan } = await import('../entry/src/main/ets/logic/Scheduler.ets');
+const { todaySummary, weeklyReview, focusElapsedMs, suggestedRemaining } =
+  await import('../entry/src/main/ets/logic/Workbench.ets');
 const { parseBeijing, formatDate, formatTime, startOfBeijingWeek, MINUTE_MS } =
   await import('../entry/src/main/ets/logic/BeijingTime.ets');
 const { parseDuration, validateRange } = await import('../entry/src/main/ets/logic/Validation.ets');
-const { Priority, RecordKind, UnscheduledReason } = await import('../entry/src/main/ets/model/PlannerModels.ets');
+const { Priority, RecordKind, TaskCategory, UnscheduledReason } = await import('../entry/src/main/ets/model/PlannerModels.ets');
 const { PlannerRepository } = await import('../entry/src/main/ets/data/PlannerRepository.ets');
 
 const monday = '2026-11-09';
@@ -117,10 +119,10 @@ class SqliteAdapter {
     this.db.prepare(sql).run(...args);
   }
 
-  async querySql(sql) {
+  async querySql(sql, args = []) {
     const query = this.db.prepare(sql);
     query.setReturnArrays(true);
-    const rows = query.all();
+    const rows = query.all(...args);
     let index = -1;
     return {
       goToNextRow: () => ++index < rows.length,
@@ -192,4 +194,385 @@ test('事务替换计划中途失败后保留上一份结果和版本', async ()
     adapter.db.close();
     delete globalThis[storeKey];
   }
+});
+
+function blankSnapshot() {
+  return { courses: [], tasks: [], availability: [], archivedTasks: [], focusSegments: [], activeFocus: null,
+    plan: null, planRevision: -1, inputRevision: 0 };
+}
+
+async function withStore(run) {
+  const store = new SqliteAdapter();
+  globalThis[storeKey] = store;
+  try {
+    await run(store);
+  } finally {
+    store.db.close();
+    delete globalThis[storeKey];
+  }
+}
+
+test('旧库首次升级及再次打开保留任务、课程和已确认安排', async () => {
+  await withStore(async (store) => {
+    // Seed rows before calling open so the new schema cannot silently replace the old data.
+    store.db.exec(`
+      CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+        deadline INTEGER NOT NULL, duration INTEGER NOT NULL, priority INTEGER NOT NULL);
+      CREATE TABLE courses (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+        location TEXT NOT NULL, start_minute INTEGER NOT NULL, end_minute INTEGER NOT NULL);
+      CREATE TABLE availability (id INTEGER PRIMARY KEY AUTOINCREMENT, start_minute INTEGER NOT NULL,
+        end_minute INTEGER NOT NULL);
+      CREATE TABLE planner_state (id INTEGER PRIMARY KEY, input_revision INTEGER NOT NULL,
+        plan_week INTEGER, plan_revision INTEGER);
+      CREATE TABLE plan_items (task_id INTEGER PRIMARY KEY, name TEXT NOT NULL, duration INTEGER NOT NULL,
+        row_order INTEGER NOT NULL, start_minute INTEGER, end_minute INTEGER, reason TEXT NOT NULL);`);
+    await store.executeSql('INSERT INTO tasks VALUES (7, ?, ?, 60, 2)', ['高数作业', tasks[0].deadline]);
+    await store.executeSql('INSERT INTO courses VALUES (3, ?, ?, ?, ?)', [course.name, course.location, course.start, course.end]);
+    await store.executeSql('INSERT INTO availability VALUES (9, ?, ?)', [free.start, free.end]);
+    await store.executeSql('INSERT INTO planner_state VALUES (1, 3, ?, 3)', [week]);
+    await store.executeSql("INSERT INTO plan_items VALUES (7, ?, 60, 0, ?, ?, '')",
+      ['高数作业', minute('20:00'), minute('21:00')]);
+    for (let openCount = 0; openCount < 2; openCount++) {
+      const repo = await PlannerRepository.open({});
+      const snapshot = await repo.load();
+      equal(snapshot.tasks[0].id, 7);
+      equal(snapshot.tasks[0].category, TaskCategory.Unclassified);
+      equal(snapshot.tasks[0].remainingMinutes, 60);
+      equal(snapshot.tasks[0].completedAt, null);
+      equal(snapshot.tasks[0].colorIndex, 0);
+      equal(snapshot.courses[0].name, course.name);
+      equal(snapshot.availability[0].start, free.start);
+      equal(snapshot.plan.scheduled[0].taskId, 7);
+      equal(snapshot.inputRevision, snapshot.planRevision);
+      equal(snapshot.activeFocus, null);
+      deepStrictEqual(snapshot.focusSegments, []);
+    }
+  });
+});
+
+test('专注暂停与恢复均可重开，确认剩余 50 分钟只记实学 25 分钟', async () => {
+  await withStore(async () => {
+    let repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[0], id: 0, category: TaskCategory.Assignment });
+    await repo.saveTask({ ...tasks[1], id: 0, category: TaskCategory.Review });
+    const before = await repo.load();
+    const firstId = before.tasks[0].id;
+    await repo.startFocus(firstId, now);
+    repo = await PlannerRepository.open({});
+    let snapshot = await repo.load();
+    const sessionId = snapshot.activeFocus.id;
+    equal(snapshot.activeFocus.initialRemaining, 60);
+    equal(snapshot.activeFocus.paused, false);
+    await rejects(repo.startFocus(before.tasks[1].id, now + MINUTE_MS));
+    await repo.pauseFocus(sessionId, now + 10 * MINUTE_MS);
+    repo = await PlannerRepository.open({});
+    snapshot = await repo.load();
+    equal(snapshot.activeFocus.paused, true);
+    equal(focusElapsedMs(snapshot.focusSegments, sessionId, now + 15 * MINUTE_MS), 10 * MINUTE_MS);
+    await repo.resumeFocus(sessionId, now + 15 * MINUTE_MS);
+    snapshot = await repo.load();
+    const end = now + 30 * MINUTE_MS;
+    equal(focusElapsedMs(snapshot.focusSegments, sessionId, end), 25 * MINUTE_MS);
+    equal(suggestedRemaining(snapshot.activeFocus.initialRemaining, 25 * MINUTE_MS), 35);
+    equal(suggestedRemaining(1, 2 * MINUTE_MS), 0);
+    await repo.pauseFocus(sessionId, end);
+    await rejects(repo.finishFocus(sessionId, end, -1));
+    await repo.finishFocus(sessionId, end, 50);
+    await repo.finishFocus(sessionId, end, 50);
+    snapshot = await (await PlannerRepository.open({})).load();
+    equal(snapshot.activeFocus, null);
+    equal(snapshot.inputRevision, before.inputRevision + 1);
+    equal(snapshot.tasks[0].durationMinutes, 60);
+    equal(snapshot.tasks[0].remainingMinutes, 50);
+    equal(snapshot.tasks[0].completedAt, null);
+    equal(weeklyReview(snapshot, end).totalMs, 25 * MINUTE_MS);
+    const next = generatePlan([], snapshot.tasks, [free], week, end);
+    equal(next.scheduled.find((item) => item.taskId === firstId).end -
+      next.scheduled.find((item) => item.taskId === firstId).start, 50);
+    equal(await repo.savePlan(next, before.inputRevision), false);
+    await repo.completeTask(firstId, end);
+    snapshot = await repo.load();
+    const completed = snapshot.tasks.find((item) => item.id === firstId);
+    equal(completed.completedAt, end);
+    equal(completed.remainingMinutes, 0);
+    equal(weeklyReview(snapshot, end).totalMs, 25 * MINUTE_MS);
+    const remaining = generatePlan([], snapshot.tasks, [free], week, end);
+    equal(remaining.scheduled.some((item) => item.taskId === firstId), false);
+    equal(remaining.unscheduled.some((item) => item.taskId === firstId), false);
+    await repo.deleteRecord(RecordKind.Task, firstId);
+    snapshot = await repo.load();
+    deepStrictEqual(weeklyReview(snapshot, end).completed.map((item) => item.id), [firstId]);
+    equal(weeklyReview(snapshot, end).totalMs, 25 * MINUTE_MS);
+  });
+});
+
+test('今日仅列本周已确认安排、未来 48 小时截止和未安排的未完成任务', () => {
+  const snapshot = blankSnapshot();
+  const justDue = { ...tasks[0], id: 4, deadline: now / MINUTE_MS };
+  const in48h = { ...tasks[0], id: 5, deadline: now / MINUTE_MS + 48 * 60 };
+  const over48h = { ...tasks[0], id: 6, deadline: in48h.deadline + 1 };
+  snapshot.tasks = [tasks[0], { ...tasks[1], completedAt: now }, tasks[2], justDue, in48h, over48h];
+  snapshot.courses = [course, { ...course, id: 2, start: week + 1440, end: week + 1480 }];
+  const saved = generatePlan([course], tasks, [free], week, now);
+  equal(todaySummary(snapshot, now).hasWeekPlan, false);
+  snapshot.plan = { ...saved, weekStart: week - 7 * 1440 };
+  equal(todaySummary(snapshot, now).hasWeekPlan, false);
+  snapshot.plan = saved;
+  snapshot.inputRevision = 4;
+  snapshot.planRevision = 3;
+  const result = todaySummary(snapshot, now);
+  equal(result.hasWeekPlan, true);
+  equal(result.stale, true);
+  deepStrictEqual(result.courses.map((item) => item.id), [course.id]);
+  deepStrictEqual(result.scheduled.map((item) => item.taskId), [3]);
+  deepStrictEqual(result.upcoming.map((item) => item.id), [1, 3, 5]);
+  deepStrictEqual(result.unscheduled.map((item) => item.id), [4, 1, 5, 6]);
+});
+
+test('专注结算写入失败可重试，并发确认完成只计一次', async () => {
+  await withStore(async (store) => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[0], id: 0 });
+    const initial = await repo.load();
+    const taskId = initial.tasks[0].id;
+    await repo.startFocus(taskId, now);
+    const sessionId = (await repo.load()).activeFocus.id;
+    await store.executeSql(`CREATE TRIGGER fail_settlement BEFORE UPDATE OF completed_at ON tasks
+      BEGIN SELECT RAISE(ABORT, 'test write failure'); END`);
+    const end = now + MINUTE_MS;
+    await rejects(repo.finishFocus(sessionId, end, 0), /test write failure/);
+    const rolledBack = await repo.load();
+    equal(rolledBack.activeFocus.id, sessionId);
+    equal(rolledBack.activeFocus.paused, false);
+    equal(rolledBack.tasks[0].completedAt, null);
+    equal(rolledBack.inputRevision, initial.inputRevision);
+    await store.executeSql('DROP TRIGGER fail_settlement');
+    await Promise.all([repo.finishFocus(sessionId, end, 0), repo.finishFocus(sessionId, end, 0)]);
+    const saved = await repo.load();
+    equal(saved.activeFocus, null);
+    equal(saved.tasks[0].completedAt, end);
+    equal(saved.tasks[0].remainingMinutes, 0);
+    equal(saved.inputRevision, initial.inputRevision + 1);
+    equal(weeklyReview(saved, end).totalMs, MINUTE_MS);
+  });
+});
+
+test('复盘跨周截取实际学习区间，分别按完成日与截止日归类', () => {
+  const start = week * MINUTE_MS;
+  const cutoff = start + 60 * MINUTE_MS;
+  const snapshot = blankSnapshot();
+  const atDeadline = { ...tasks[0], id: 1, deadline: week + 30, completedAt: start + 30 * MINUTE_MS };
+  const late = { ...atDeadline, id: 2, completedAt: atDeadline.completedAt + 1 };
+  const previousWeekDue = { ...late, id: 3, deadline: week - 1, completedAt: cutoff };
+  const overdue = { ...tasks[0], id: 4, deadline: week + 60 };
+  snapshot.tasks = [atDeadline, previousWeekDue, overdue, { ...overdue, id: 5, deadline: week - 1 },
+    { ...overdue, id: 6, deadline: week + 61 }];
+  snapshot.archivedTasks = [late, { ...overdue, id: 7 }];
+  snapshot.focusSegments = [
+    { sessionId: 1, taskId: 2, startMs: start - 20 * MINUTE_MS, endMs: start + 10 * MINUTE_MS },
+    { sessionId: 1, taskId: 2, startMs: start + 15 * MINUTE_MS, endMs: start + 30 * MINUTE_MS },
+    { sessionId: 2, taskId: 4, startMs: cutoff - MINUTE_MS, endMs: null }
+  ];
+  const report = weeklyReview(snapshot, cutoff);
+  equal(report.totalMs, 26 * MINUTE_MS);
+  deepStrictEqual(report.completed.map((item) => item.id), [3, 2, 1]);
+  deepStrictEqual(report.lateCompleted.map((item) => item.id), [2]);
+  deepStrictEqual(report.overdue.map((item) => item.id), [4]);
+  equal(report.segments[2].startMs, start);
+  equal(report.segments[0].endMs, cutoff);
+});
+
+test('课程教师与颜色兼容旧调用，重新打开后保留且旧预览失效', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveCourse({ ...course, id: 0 });
+    let snapshot = await repo.load();
+    equal(snapshot.courses[0].teacher, '');
+    equal(snapshot.courses[0].colorIndex, 0);
+    const oldRevision = snapshot.inputRevision;
+    const id = snapshot.courses[0].id;
+    await repo.saveCourse({ ...course, id, teacher: '张老师', colorIndex: 4 });
+    const reopened = await PlannerRepository.open({});
+    snapshot = await reopened.load();
+    equal(snapshot.courses[0].teacher, '张老师');
+    equal(snapshot.courses[0].colorIndex, 4);
+    equal(snapshot.inputRevision, oldRevision + 1);
+    await reopened.saveCourse({ ...course, id, name: '软件工程 II' });
+    snapshot = await reopened.load();
+    equal(snapshot.courses[0].teacher, '张老师');
+    equal(snapshot.courses[0].colorIndex, 4);
+    equal(await reopened.savePlan({ weekStart: week, scheduled: [], unscheduled: [] }, oldRevision), false);
+    await reopened.deleteRecord(RecordKind.Course, id);
+    equal((await reopened.load()).courses.length, 0);
+  });
+});
+
+test('倒数日按北京时间自然日计算，覆盖当天、已过、跨年与闰日', async () => {
+  const { countdownDays } = await import('../entry/src/main/ets/logic/TaskCountdown.ets');
+  const at = (date, time = '12:00') => parseBeijing(date, time) * MINUTE_MS;
+  equal(countdownDays(minute('23:59', '2026-12-07'), at('2026-11-29')), 8);
+  equal(countdownDays(minute('23:59', '2026-11-21'), at('2026-11-29')), -8);
+  equal(countdownDays(minute('00:01', '2026-11-29'), at('2026-11-29', '23:59')), 0);
+  equal(countdownDays(minute('23:59', '2026-12-07'), at('2026-12-08', '00:00')), -1);
+  equal(countdownDays(minute('00:00', '2027-01-01'), at('2026-12-31', '23:59')), 1);
+  equal(countdownDays(minute('23:59', '2028-03-01'), at('2028-02-28')), 2);
+});
+
+test('任务卡片颜色保存重开保留，旧调用不覆盖颜色且非法颜色不写入', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[0], id: 0, colorIndex: 4, remainingMinutes: 45 });
+    let saved = (await repo.load()).tasks[0];
+    equal(saved.colorIndex, 4);
+    await repo.saveTask({ id: saved.id, name: '新名称', deadline: saved.deadline,
+      durationMinutes: saved.durationMinutes, priority: saved.priority });
+    const reopened = await PlannerRepository.open({});
+    saved = (await reopened.load()).tasks[0];
+    equal(saved.colorIndex, 4);
+    equal(saved.remainingMinutes, 45);
+    equal(saved.name, '新名称');
+    const revision = (await reopened.load()).inputRevision;
+    await rejects(reopened.saveTask({ ...saved, colorIndex: 8 }), /卡片颜色/);
+    await rejects(reopened.saveTask({ ...saved, colorIndex: 1.5 }), /卡片颜色/);
+    equal((await reopened.load()).inputRevision, revision);
+    equal((await reopened.load()).tasks[0].colorIndex, 4);
+  });
+});
+
+test('点击课程表按用户作息预填节次，休息时段预填半小时', async () => {
+  const { courseSlot } = await import('../entry/src/main/ets/logic/Timetable.ets');
+  deepStrictEqual(courseSlot(week, 510), { start: week + 480, end: week + 585 });
+  deepStrictEqual(courseSlot(week + 4 * 1440, 630), { start: week + 4 * 1440 + 615, end: week + 4 * 1440 + 720 });
+  deepStrictEqual(courseSlot(week, 1235), { start: week + 1235, end: week + 1285 });
+  deepStrictEqual(courseSlot(week, 600), { start: week + 600, end: week + 630 });
+  deepStrictEqual(courseSlot(week, 1439), { start: week + 1410, end: week + 1440 });
+});
+
+test('课程列表同名只显示一组，保留各次时间地点和标识且不改变原数据', async () => {
+  const { groupCoursesByName } = await import('../entry/src/main/ets/logic/Timetable.ets');
+  const rows = [
+    { ...course, id: 3, name: ' 信息论 ', start: week + 1440 + 480, end: week + 1440 + 585, teacher: '乙', location: 'B' },
+    { ...course, id: 2, name: '信息论', start: week + 480, end: week + 585, teacher: '甲', location: 'A' },
+    { ...course, id: 1, name: '密码学', start: week + 615, end: week + 720 }
+  ];
+  const original = structuredClone(rows);
+  const groups = groupCoursesByName(rows);
+  deepStrictEqual(groups.map(g => g.name), ['信息论', '密码学']);
+  deepStrictEqual(groups[0].courses.map(c => [c.id, c.start, c.teacher, c.location]), [
+    [2, week + 480, '甲', 'A'], [3, week + 1440 + 480, '乙', 'B']
+  ]);
+  deepStrictEqual(groups.flatMap(g => g.courses.map(c => c.id)).sort(), [1, 2, 3]);
+  deepStrictEqual(rows, original);
+  deepStrictEqual(groupCoursesByName([]), []);
+});
+
+test('真实第15周7次课程合并为4张卡片，课表网格仍保留全部7次占用', async () => {
+  const { groupCoursesByName, timetableData } = await import('../entry/src/main/ets/logic/Timetable.ets');
+  const { buildSemesterCourses, SEMESTER_WEEK_START } = await import('../entry/src/main/ets/data/SemesterTimetable.ets');
+  const selectedWeek = SEMESTER_WEEK_START + 14 * 7 * 1440;
+  const all = buildSemesterCourses();
+  const rows = all.filter(c => c.start >= selectedWeek && c.start < selectedWeek + 7 * 1440);
+  equal(rows.length, 7);
+  const groups = groupCoursesByName(rows);
+  equal(groups.length, 4);
+  deepStrictEqual(groups.map(g => g.courses.length), [2, 2, 2, 1]);
+  equal(timetableData(rows, selectedWeek).days.flatMap(d => d.items).length, 7);
+  equal(all.length, 161);
+});
+
+test('课程表跨周过滤、实际时长与重叠并排布局，修改输入后重新计算', async () => {
+  const { timetableData } = await import('../entry/src/main/ets/logic/Timetable.ets');
+  const rows = [
+    { ...course, id: 1, start: week + 480, end: week + 585 },
+    { ...course, id: 2, start: week + 510, end: week + 570 },
+    { ...course, id: 3, start: week + 585, end: week + 615 },
+    { ...course, id: 4, start: week + 7 * 1440 + 480, end: week + 7 * 1440 + 585 },
+    { ...course, id: 5, start: week - 30, end: week + 15 }
+  ];
+  const before = structuredClone(rows);
+  const data = timetableData(rows, week);
+  equal(data.days.length, 7);
+  equal(data.startHour, 0);
+  equal(data.endHour, 22);
+  deepStrictEqual(data.days[0].items.map(i => [i.course.id, i.lane, i.laneCount]), [[5, 0, 1], [1, 0, 2], [2, 1, 2], [3, 0, 1]]);
+  equal(data.days[0].items[1].end - data.days[0].items[1].start, 105);
+  equal(data.days[0].items[0].start, week);
+  deepStrictEqual(rows, before);
+  const edited = timetableData([{ ...rows[0], start: week + 1440 + 480, end: week + 1440 + 585 }], week);
+  equal(edited.days[0].items.length, 0);
+  equal(edited.days[1].items[0].course.id, 1);
+});
+
+test('真实课表21条周次规则展开为161次，包含实验课、课设及第19周', async () => {
+  const { buildSemesterCourses, semesterWeek, SEMESTER_COURSE_RULES, SEMESTER_WEEK_START } =
+    await import('../entry/src/main/ets/data/SemesterTimetable.ets');
+  const rows = buildSemesterCourses();
+  equal(SEMESTER_COURSE_RULES.length, 21);
+  equal(rows.length, 161);
+  equal(new Set(rows.map(c => c.name + '/' + c.start + '/' + c.end)).size, 161);
+  equal(semesterWeek(parseBeijing('2026-11-23', '00:00')), 13);
+  equal(semesterWeek(parseBeijing('2027-01-04', '00:00')), 19);
+  const find = (name, date) => rows.filter(c => c.name === name && formatDate(c.start) === date)
+    .map(c => [formatTime(c.start), formatTime(c.end)]);
+  deepStrictEqual(find('计算机网络实验', '2026-10-18'), [['08:00', '12:00']]);
+  deepStrictEqual(find('计算机网络实验', '2026-10-25'), [['08:00', '12:00']]);
+  deepStrictEqual(find('软件工程原理与应用课程设计', '2026-10-30'),
+    [['13:10', '14:00'], ['18:45', '21:25']]);
+  deepStrictEqual(find('AI辅助可信编程', '2027-01-05'), [['14:00', '15:45']]);
+  deepStrictEqual(find('AI辅助可信编程', '2027-01-06'), [['16:15', '18:00']]);
+  deepStrictEqual(find('AI辅助可信编程', '2026-12-22'), []);
+  equal(rows.filter(c => c.start >= parseBeijing('2026-11-23', '00:00') &&
+    c.start < parseBeijing('2026-11-30', '00:00')).length, 8);
+  for (let w = 1; w <= 19; w++) {
+    const inWeek = rows.filter(c => c.start >= SEMESTER_WEEK_START + (w - 1) * 10080 &&
+      c.start < SEMESTER_WEEK_START + w * 10080);
+    for (let i = 1; i < inWeek.length; i++) {
+      equal(inWeek[i].start >= inWeek[i - 1].end, true, 'unexpected overlap in week ' + w);
+    }
+  }
+});
+
+test('整学期录入跳过已有课程、补教师、保留自定义颜色，重启与删除后不重复导入', async () => {
+  const { buildSemesterCourses, SEMESTER_COURSE_SET } =
+    await import('../entry/src/main/ets/data/SemesterTimetable.ets');
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    const rows = buildSemesterCourses();
+    await repo.saveCourse({ ...rows[0], teacher: '', colorIndex: 6, location: '自定义地点' });
+    const before = await repo.load();
+    equal(await repo.importCoursesOnce(SEMESTER_COURSE_SET, rows), 160);
+    const imported = await repo.load();
+    equal(imported.courses.length, 161);
+    equal(imported.courses[0].teacher, rows[0].teacher);
+    equal(imported.courses[0].colorIndex, 6);
+    equal(imported.courses[0].location, '自定义地点');
+    equal(imported.inputRevision, before.inputRevision + 1);
+    const reopened = await PlannerRepository.open({});
+    equal(await reopened.importCoursesOnce(SEMESTER_COURSE_SET, rows), -1);
+    equal((await reopened.load()).inputRevision, imported.inputRevision);
+    await reopened.deleteRecord(RecordKind.Course, imported.courses[0].id);
+    equal(await reopened.importCoursesOnce(SEMESTER_COURSE_SET, rows), -1);
+    equal((await reopened.load()).courses.length, 160);
+  });
+});
+
+test('学期课表录入中途失败全部回滚，重试可完整录入', async () => {
+  const { buildSemesterCourses, SEMESTER_COURSE_SET } =
+    await import('../entry/src/main/ets/data/SemesterTimetable.ets');
+  await withStore(async (store) => {
+    const repo = await PlannerRepository.open({});
+    const rows = buildSemesterCourses();
+    const realExecute = store.executeSql.bind(store);
+    let inserted = 0;
+    store.executeSql = async (sql, args) => {
+      if (sql.startsWith('INSERT INTO courses') && ++inserted === 50) throw new Error('injected failure');
+      return realExecute(sql, args);
+    };
+    await rejects(repo.importCoursesOnce(SEMESTER_COURSE_SET, rows), /injected failure/);
+    equal((await repo.load()).courses.length, 0);
+    equal((await repo.load()).inputRevision, 0);
+    store.executeSql = realExecute;
+    equal(await repo.importCoursesOnce(SEMESTER_COURSE_SET, rows), 161);
+    equal((await repo.load()).courses.length, 161);
+  });
 });

@@ -53,13 +53,14 @@ export function generatePlan(courses: Course[], tasks: Task[], availability: Ava
   }
 
   const result: PlanResult = { weekStart: weekStart, scheduled: [], unscheduled: [] };
-  const ordered = tasks.slice();
+  const ordered = tasks.filter((task: Task): boolean => task.completedAt === undefined || task.completedAt === null);
   ordered.sort((left: Task, right: Task): number =>
     left.deadline - right.deadline || right.priority - left.priority || left.id - right.id);
   for (const task of ordered) {
+    const remaining: number = task.remainingMinutes ?? task.durationMinutes;
     if (task.deadline * MINUTE_MS <= now) {
       result.unscheduled.push({
-        taskId: task.id, name: task.name, durationMinutes: task.durationMinutes, reason: UnscheduledReason.Overdue
+        taskId: task.id, name: task.name, durationMinutes: remaining, reason: UnscheduledReason.Overdue
       });
       continue;
     }
@@ -67,11 +68,11 @@ export function generatePlan(courses: Course[], tasks: Task[], availability: Ava
     let allocated = false;
     for (let index = 0; index < free.length; index++) {
       const slot = free[index];
-      const finish = slot.start + task.durationMinutes;
+      const finish = slot.start + remaining;
       if (finish > Math.min(slot.end, task.deadline)) {
         continue;
       }
-      result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: task.durationMinutes,
+      result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: remaining,
         start: slot.start, end: finish });
       if (finish === slot.end) {
         free.splice(index, 1);
@@ -83,7 +84,7 @@ export function generatePlan(courses: Course[], tasks: Task[], availability: Ava
     }
 
     if (!allocated) {
-      result.unscheduled.push({ taskId: task.id, name: task.name, durationMinutes: task.durationMinutes,
+      result.unscheduled.push({ taskId: task.id, name: task.name, durationMinutes: remaining,
         reason: UnscheduledReason.NoContinuousSlot });
     }
   }
