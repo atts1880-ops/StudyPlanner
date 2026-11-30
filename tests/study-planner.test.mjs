@@ -38,7 +38,7 @@ const { todaySummary, weeklyReview, focusElapsedMs, suggestedRemaining } =
   await import('../entry/src/main/ets/logic/Workbench.ets');
 const { parseBeijing, formatDate, formatTime, startOfBeijingWeek, MINUTE_MS } =
   await import('../entry/src/main/ets/logic/BeijingTime.ets');
-const { parseDuration, validateRange } = await import('../entry/src/main/ets/logic/Validation.ets');
+const { parseDuration, validateRange, validateTaskSchedule } = await import('../entry/src/main/ets/logic/Validation.ets');
 const { Priority, RecordKind, TaskCategory, UnscheduledReason } = await import('../entry/src/main/ets/model/PlannerModels.ets');
 const { PlannerRepository } = await import('../entry/src/main/ets/data/PlannerRepository.ets');
 
@@ -211,6 +211,74 @@ async function withStore(run) {
     delete globalThis[storeKey];
   }
 }
+
+test('排程设置拒绝无效截止日期、时刻和预计耗时', () => {
+  const invalidDate = validateTaskSchedule('2026-02-29', '17:00', '90');
+  equal(Number.isNaN(invalidDate.deadline), true);
+  equal(invalidDate.dateError !== '', true);
+  equal(invalidDate.timeError, '');
+
+  for (const [time, duration] of [['24:00', '0'], ['17:60', '1441'], ['17:0', '1.5']]) {
+    const invalid = validateTaskSchedule(monday, time, duration);
+    equal(Number.isNaN(invalid.deadline), true);
+    equal(Number.isNaN(invalid.durationMinutes), true);
+    equal(invalid.timeError !== '', true);
+    equal(invalid.durationError !== '', true);
+  }
+  const valid = validateTaskSchedule(monday, ' 17:00 ', ' 90 ');
+  equal(valid.deadline, Date.parse('2026-11-09T09:00:00Z') / MINUTE_MS);
+  equal(valid.durationMinutes, 90);
+});
+
+test('自定义截止时间、预计耗时和优先级重新打开后参与排程', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    const settings = validateTaskSchedule(monday, '17:00', '90');
+    await repo.saveAvailability({ id: 0, start: minute('15:00'), end: minute('18:00') });
+    await repo.saveTask({ id: 0, name: '普通任务', deadline: settings.deadline,
+      durationMinutes: settings.durationMinutes, priority: Priority.Normal });
+    await repo.saveTask({ id: 0, name: '高优先级任务', deadline: settings.deadline,
+      durationMinutes: settings.durationMinutes, priority: Priority.High });
+
+    const reopened = await PlannerRepository.open({});
+    const snapshot = await reopened.load();
+    const plan = generatePlan(snapshot.courses, snapshot.tasks, snapshot.availability, week, minute('14:00') * MINUTE_MS);
+    deepStrictEqual(plan.scheduled.map(({ name, start, end }) => [name, formatTime(start), formatTime(end)]),
+      [['高优先级任务', '15:00', '16:30']]);
+    deepStrictEqual(plan.unscheduled.map(({ name, reason }) => [name, reason]),
+      [['普通任务', UnscheduledReason.NoContinuousSlot]]);
+  });
+});
+
+test('更改任务预计耗时会更新未开始任务的排程用时，并保留已记录的专注进度', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[0], id: 0 });
+    const saved = (await repo.load()).tasks[0];
+    const changeEstimate = (durationMinutes) => repo.saveTask({ id: saved.id, name: saved.name,
+      deadline: saved.deadline, durationMinutes, priority: saved.priority });
+
+    await changeEstimate(90);
+    equal((await repo.load()).tasks[0].remainingMinutes, 90);
+    await repo.startFocus(saved.id, now);
+    const focus = (await repo.load()).activeFocus;
+    await repo.finishFocus(focus.id, now + 20 * MINUTE_MS, 90);
+    await changeEstimate(120);
+
+    const updated = (await repo.load()).tasks[0];
+    equal(updated.durationMinutes, 120);
+    equal(updated.remainingMinutes, 90);
+    equal(updated.completedAt, null);
+
+    const completedAt = now + 40 * MINUTE_MS;
+    await repo.completeTask(saved.id, completedAt);
+    await changeEstimate(150);
+    const completed = (await repo.load()).tasks[0];
+    equal(completed.durationMinutes, 150);
+    equal(completed.remainingMinutes, 0);
+    equal(completed.completedAt, completedAt);
+  });
+});
 
 test('沿用上一周的可学习时间保留已有记录，重复操作不影响排程版本', async () => {
   await withStore(async () => {

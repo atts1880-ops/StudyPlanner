@@ -10,7 +10,7 @@ import { PlannerRepository } from '../data/PlannerRepository';
 import { currentMinute, DAY_MINUTES, formatDate, formatTime, parseBeijing,
   startOfBeijingWeek, WEEK_MINUTES } from '../logic/BeijingTime';
 import { generatePlan } from '../logic/Scheduler';
-import { parseDuration, validateRange } from '../logic/Validation';
+import { validateRange, validateTaskSchedule } from '../logic/Validation';
 import { Availability, Course, PlanResult, PlannerSnapshot, Priority, RecordKind,
   ScheduledTask, Task, TimeRange, TaskCategory, UnscheduledReason, UnscheduledTask } from '../model/PlannerModels';
 
@@ -85,12 +85,12 @@ struct Index {
   @State completedList: boolean = false;
   @State detailId: number = 0;
   @State manageWeek: boolean = false;
-  @State editingCompleted: boolean = false;
   @State notice: string = '';
   @State noticeError: boolean = false;
 
   @State courseSheetOpen: boolean = false;
   @State taskSheetOpen: boolean = false;
+  @State taskScheduleExpanded: boolean = false;
   @State showCourseList: boolean = false;
   @State teacher: string = '';
   @State colorIndex: number = 0;
@@ -104,8 +104,6 @@ struct Index {
   @State duration: string = '';
   @State priority: Priority = Priority.Normal;
   @State category: TaskCategory = TaskCategory.Assignment;
-  @State remaining: string = '';
-  @State remainingError: string = '';
   @State nameError: string = '';
   @State dateError: string = '';
   @State startError: string = '';
@@ -274,12 +272,11 @@ struct Index {
     this.startError = '';
     this.endError = '';
     this.durationError = '';
-    this.remainingError = '';
   }
 
   private newRecord(): void {
     this.editId = 0;
-    this.editingCompleted = false;
+    this.taskScheduleExpanded = false;
     this.name = '';
     this.location = '';
     this.teacher = '';
@@ -291,7 +288,6 @@ struct Index {
     this.duration = this.kind === RecordKind.Task ? '60' : '';
     this.priority = Priority.Normal;
     this.category = TaskCategory.Unclassified;
-    this.remaining = '';
     this.clearFieldErrors();
     this.courseSheetOpen = this.kind === RecordKind.Course;
     this.taskSheetOpen = this.kind === RecordKind.Task;
@@ -329,9 +325,7 @@ struct Index {
     this.duration = `${item.durationMinutes}`;
     this.priority = item.priority;
     this.colorIndex = item.colorIndex ?? 0;
-    this.editingCompleted = item.completedAt != null;
     this.category = item.category ?? TaskCategory.Unclassified;
-    this.remaining = `${item.remainingMinutes ?? item.durationMinutes}`;
   }
 
   private editAvailability(item: Availability): void {
@@ -367,19 +361,18 @@ struct Index {
     this.message('');
     try {
       if (this.kind === RecordKind.Task) {
-        const validDate = !Number.isNaN(parseBeijing(this.date, '00:00'));
-        const deadline = parseBeijing(this.date, this.endTime);
-        const duration = parseDuration(this.duration);
-        this.dateError = validDate ? '' : '请输入有效截止日期，例如 2026-11-09。';
-        this.endError = validDate && Number.isNaN(deadline) ? '请输入截止时间，例如 21:00。' : '';
-        this.durationError = Number.isNaN(duration) ? '请输入 1～1440 的整数。' : '';
-        const remaining = this.editingCompleted ? 0 : (this.editId === 0 ? duration : parseDuration(this.remaining));
-        this.remainingError = Number.isNaN(remaining) ? '请输入 1～1440 的整数。' : '';
-        if (this.nameError !== '' || Number.isNaN(deadline) || Number.isNaN(duration) || Number.isNaN(remaining)) {
+        const schedule = validateTaskSchedule(this.date, this.endTime, this.duration);
+        this.dateError = schedule.dateError;
+        this.endError = schedule.timeError;
+        this.durationError = schedule.durationError;
+        if (this.endError !== '' || this.durationError !== '') {
+          this.taskScheduleExpanded = true;
+        }
+        if (this.nameError !== '' || Number.isNaN(schedule.deadline) || Number.isNaN(schedule.durationMinutes)) {
           return;
         }
-        await repository.saveTask({ id: this.editId, name: name, deadline: deadline,
-          durationMinutes: duration, priority: this.priority, category: this.category, remainingMinutes: remaining,
+        await repository.saveTask({ id: this.editId, name: name, deadline: schedule.deadline,
+          durationMinutes: schedule.durationMinutes, priority: this.priority, category: this.category,
           colorIndex: this.colorIndex });
       } else {
         const checked = validateRange(this.date, this.startTime, this.endTime);
@@ -684,7 +677,7 @@ struct Index {
   private taskCard(item: Task, archived: boolean) {
     Column({ space: 7 }) {
       Text(item.name).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      Text(`${formatDate(item.deadline)} 截止`)
+      Text(`${formatDate(item.deadline)} ${formatTime(item.deadline)} 截止`)
         .fontSize(14).fontColor($r('app.color.muted'))
       if (item.completedAt != null) {
         Text(`完成于 ${formatDate(Math.floor(Number(item.completedAt) / 60000))} ${formatTime(Math.floor(Number(item.completedAt) / 60000))}`)
@@ -866,6 +859,39 @@ struct Index {
   }
 
   @Builder
+  private taskScheduleSettings() {
+    Column({ space: 10 }) {
+      ChoiceButton({ label: this.taskScheduleExpanded ? '收起排程设置' : '排程设置', locked: this.busy,
+        onTap: (): void => {
+          this.getUIContext().getFocusController().clearFocus();
+          this.taskScheduleExpanded = !this.taskScheduleExpanded;
+        } })
+      if (this.taskScheduleExpanded) {
+        PlannerField({ label: '截止时间', value: this.endTime, hint: 'HH:mm，例如 21:00', error: this.endError,
+          locked: this.busy, onValueChange: (value: string): void => { this.endTime = value; this.endError = ''; } })
+        PlannerField({ label: '预计耗时（分钟）', value: this.duration, hint: '1～1440', error: this.durationError,
+          numeric: true, locked: this.busy,
+          onValueChange: (value: string): void => { this.duration = value; this.durationError = ''; } })
+        Text('优先级').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Row({ space: 8 }) {
+          Column() {
+            ChoiceButton({ label: '低', selected: this.priority === Priority.Low, locked: this.busy,
+              onTap: (): void => { this.priority = Priority.Low; } })
+          }.layoutWeight(1)
+          Column() {
+            ChoiceButton({ label: '普通', selected: this.priority === Priority.Normal, locked: this.busy,
+              onTap: (): void => { this.priority = Priority.Normal; } })
+          }.layoutWeight(1)
+          Column() {
+            ChoiceButton({ label: '高', selected: this.priority === Priority.High, locked: this.busy,
+              onTap: (): void => { this.priority = Priority.High; } })
+          }.layoutWeight(1)
+        }.width('100%')
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private taskSheet() {
     Column() {
       Row({ space: 12 }) {
@@ -901,6 +927,7 @@ struct Index {
               Text(this.dateError).fontSize(13).fontColor($r('app.color.danger'))
             }
           }.width('100%').alignItems(HorizontalAlign.Start)
+          this.taskScheduleSettings()
           Column({ space: 10 }) {
             Text('颜色').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
             TaskColorPicker({ selected: this.colorIndex, busy: this.busy,

@@ -228,8 +228,11 @@ export class PlannerRepository {
         throw new Error('待完成任务的剩余耗时至少为 1 分钟。');
       }
       await this.store.executeSql(`UPDATE tasks SET name = ?, deadline = ?, duration = ?, priority = ?,
-        category = COALESCE(?, category), color_index = COALESCE(?, color_index), remaining_minutes = CASE WHEN completed_at IS NOT NULL THEN 0
-          ELSE COALESCE(?, CASE WHEN remaining_minutes = duration THEN ? ELSE remaining_minutes END, ?) END
+        category = COALESCE(?, category), color_index = COALESCE(?, color_index),
+        remaining_minutes = CASE WHEN completed_at IS NOT NULL THEN 0
+          ELSE COALESCE(?, CASE WHEN remaining_minutes = duration
+            AND NOT EXISTS (SELECT 1 FROM focus_sessions WHERE focus_sessions.task_id = tasks.id)
+            THEN ? ELSE remaining_minutes END, ?) END
         WHERE id = ? AND archived = 0`, [task.name, task.deadline, task.durationMinutes, task.priority,
         task.category ?? null, task.colorIndex ?? null, task.remainingMinutes ?? null, task.durationMinutes, task.durationMinutes, task.id]);
       await this.store.executeSql(BUMP_REVISION);
