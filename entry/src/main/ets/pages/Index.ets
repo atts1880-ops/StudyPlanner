@@ -5,10 +5,12 @@ import { TaskCountdownGrid, TaskColorPicker } from '../components/TaskCountdownV
 import { CourseTimetable, CourseColorPicker } from '../components/CourseTimetable';
 import { SCHOOL_PERIODS, groupCoursesByName } from '../logic/Timetable';
 import type { CourseGroup } from '../logic/Timetable';
-import { buildSemesterCourses, semesterWeek, SEMESTER_COURSE_SET } from '../data/SemesterTimetable';
+import { buildSemesterCourses, semesterWeek, SEMESTER_COURSE_SET, SEMESTER_WEEK_COUNT } from '../data/SemesterTimetable';
 import { PlannerRepository } from '../data/PlannerRepository';
+import { TaskReminders } from '../data/TaskReminders';
 import { currentMinute, DAY_MINUTES, formatDate, formatTime, parseBeijing,
   startOfBeijingWeek, WEEK_MINUTES } from '../logic/BeijingTime';
+import { buildRepeatedCourses, CourseRepeat } from '../logic/CourseRepeat';
 import { generatePlan } from '../logic/Scheduler';
 import { validateRange, validateTaskSchedule } from '../logic/Validation';
 import { Availability, Course, PlanResult, PlannerSnapshot, Priority, RecordKind,
@@ -69,6 +71,8 @@ function rangeLabel(start: number, end: number): string {
 @Component
 struct Index {
   private repository: PlannerRepository | null = null;
+  private reminders: TaskReminders | null = null;
+  private reminderRead: number = 0;
   private clock: number = -1;
   private previewRevision: number = 0;
   private scroller: Scroller = new Scroller();
@@ -89,8 +93,15 @@ struct Index {
   @State noticeError: boolean = false;
 
   @State courseSheetOpen: boolean = false;
+  @State courseRepeatOpen: boolean = false;
+  @State courseRepeatFirst: string = '';
+  @State courseRepeatLast: string = '';
+  @State courseRepeatPattern: CourseRepeat = CourseRepeat.Every;
+  @State courseRepeatError: string = '';
   @State taskSheetOpen: boolean = false;
   @State taskScheduleExpanded: boolean = false;
+  @State reminderLead: number = 0;
+  @State reminderLoading: boolean = false;
   @State showCourseList: boolean = false;
   @State teacher: string = '';
   @State colorIndex: number = 0;
@@ -125,6 +136,12 @@ struct Index {
 
   onPageShow(): void {
     this.startClock();
+    if (this.ready && !this.busy) {
+      this.reconcileTaskReminders(this.snapshot.tasks);
+      if (this.detailId > 0) {
+        this.loadTaskReminder(this.detailId);
+      }
+    }
   }
 
   onPageHide(): void {
@@ -167,12 +184,14 @@ struct Index {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const repository = this.repository ?? await PlannerRepository.open(context);
       this.repository = repository;
+      this.reminders = this.reminders ?? new TaskReminders(context);
       const semesterCourses = buildSemesterCourses();
       const added = await repository.importCoursesOnce(SEMESTER_COURSE_SET, semesterCourses);
       const snapshot = await repository.load();
       this.snapshot = snapshot;
       this.ready = true;
       this.message(added >= 0 ? `本学期课表已录入，共 ${semesterCourses.length} 次课程，新增 ${added} 次。` : '');
+      this.reconcileTaskReminders(snapshot.tasks);
     } catch (error) {
       this.message('无法读取本地数据，请重试。', true);
       console.error(`Planner initialization failed: ${(error as Error).message}`);
@@ -200,6 +219,8 @@ struct Index {
     this.navigate(Page.Tasks);
     this.editorOpen = false;
     this.detailId = id;
+    this.reminderLead = 0;
+    this.loadTaskReminder(id);
   }
 
   private taskDetail(): Task[] {
@@ -219,7 +240,73 @@ struct Index {
     return this.snapshot.activeFocus?.taskId === id;
   }
 
-  private async updateData(action: (r: PlannerRepository) => Promise<void>, success: string): Promise<void> {
+  private async reconcileTaskReminders(tasks: Task[]): Promise<void> {
+    try {
+      await this.reminders?.reconcile(tasks);
+    } catch (error) {
+      console.error(`Task reminder reconciliation failed: ${(error as Error).message}`);
+    }
+  }
+
+  private async loadTaskReminder(taskId: number): Promise<void> {
+    const reminders = this.reminders;
+    const read = ++this.reminderRead;
+    this.reminderLoading = false;
+    if (reminders === null || !this.snapshot.tasks.some((task: Task): boolean =>
+      task.id === taskId && task.completedAt == null)) {
+      return;
+    }
+    this.reminderLoading = true;
+    try {
+      const lead = await reminders.load(taskId);
+      if (read === this.reminderRead && taskId === this.detailId) {
+        this.reminderLead = lead;
+      }
+    } catch (error) {
+      if (read === this.reminderRead && taskId === this.detailId) {
+        this.reminderLead = -1;
+      }
+      console.error(`Task reminder load failed: ${(error as Error).message}`);
+    } finally {
+      if (read === this.reminderRead) {
+        this.reminderLoading = false;
+      }
+    }
+  }
+
+  private async setTaskReminder(task: Task, lead: number): Promise<void> {
+    const reminders = this.reminders;
+    if (reminders === null || this.busy || this.reminderLoading) {
+      return;
+    }
+    this.busy = true;
+    this.message('');
+    try {
+      await reminders.save(task, lead);
+      this.reminderLead = lead;
+      this.message(lead === 0 ? '到期提醒已关闭。' : '到期提醒已保存到系统日历。');
+    } catch (error) {
+      this.message((error as Error).message || '系统日历提醒设置失败，请重试。', true);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async removeTaskReminder(taskId: number): Promise<string> {
+    if (taskId <= 0 || this.reminders === null) {
+      return '';
+    }
+    try {
+      await this.reminders.remove(taskId);
+      return '';
+    } catch (error) {
+      console.error(`Task reminder deletion failed: ${(error as Error).message}`);
+      return '提醒未能取消，请在系统日历中检查。';
+    }
+  }
+
+  private async updateData(action: (r: PlannerRepository) => Promise<void>, success: string,
+    removeReminderFor: number = 0): Promise<void> {
     const repository = this.repository;
     if (repository === null || !this.ready || this.busy) {
       return;
@@ -228,6 +315,7 @@ struct Index {
     this.message('');
     try {
       await action(repository);
+      const reminderWarning = await this.removeTaskReminder(removeReminderFor);
       try {
         const snapshot = await repository.load();
         if (this.previewReady && this.previewRevision !== snapshot.inputRevision) {
@@ -235,7 +323,7 @@ struct Index {
         }
         this.snapshot = snapshot;
         this.nowMs = Date.now();
-        this.message(success);
+        this.message(reminderWarning === '' ? success : `${success} ${reminderWarning}`, reminderWarning !== '');
       } catch (error) {
         this.ready = false;
         this.previewReady = false;
@@ -276,6 +364,8 @@ struct Index {
 
   private newRecord(): void {
     this.editId = 0;
+    this.courseRepeatOpen = false;
+    this.courseRepeatError = '';
     this.taskScheduleExpanded = false;
     this.name = '';
     this.location = '';
@@ -302,6 +392,18 @@ struct Index {
     this.date = formatDate(range.start);
     this.startTime = formatTime(range.start);
     this.endTime = formatTime(range.end);
+  }
+
+  private toggleCourseRepeat(): void {
+    this.getUIContext().getFocusController().clearFocus();
+    if (!this.courseRepeatOpen) {
+      const selectedWeek = semesterWeek(startOfBeijingWeek(parseBeijing(this.date, '00:00')));
+      this.courseRepeatFirst = `${selectedWeek || 1}`;
+      this.courseRepeatLast = `${SEMESTER_WEEK_COUNT}`;
+      this.courseRepeatPattern = CourseRepeat.Every;
+    }
+    this.courseRepeatError = '';
+    this.courseRepeatOpen = !this.courseRepeatOpen;
   }
 
   private editCourse(item: Course): void {
@@ -359,6 +461,8 @@ struct Index {
 
     this.busy = true;
     this.message('');
+    let success = '记录已保存。';
+    let reminderWarning = false;
     try {
       if (this.kind === RecordKind.Task) {
         const schedule = validateTaskSchedule(this.date, this.endTime, this.duration);
@@ -371,9 +475,24 @@ struct Index {
         if (this.nameError !== '' || Number.isNaN(schedule.deadline) || Number.isNaN(schedule.durationMinutes)) {
           return;
         }
-        await repository.saveTask({ id: this.editId, name: name, deadline: schedule.deadline,
+        const task: Task = { id: this.editId, name: name, deadline: schedule.deadline,
           durationMinutes: schedule.durationMinutes, priority: this.priority, category: this.category,
-          colorIndex: this.colorIndex });
+          colorIndex: this.colorIndex };
+        await repository.saveTask(task);
+        const previous = this.snapshot.tasks.find((item: Task): boolean => item.id === task.id);
+        if (previous !== undefined && previous.completedAt == null && this.reminders !== null &&
+          (previous.name !== task.name || previous.deadline !== task.deadline)) {
+          try {
+            if (await this.reminders.sync(task)) {
+              success += '原提醒时间已过，提醒已关闭。';
+            }
+          } catch (error) {
+            reminderWarning = true;
+            success += '系统日历提醒更新失败，请检查提醒设置。';
+            console.error(`Task reminder update failed: ${(error as Error).message}`);
+          }
+          this.loadTaskReminder(task.id);
+        }
       } else {
         const checked = validateRange(this.date, this.startTime, this.endTime);
         this.dateError = checked.dateError;
@@ -384,8 +503,29 @@ struct Index {
           return;
         }
         if (this.kind === RecordKind.Course) {
-          await repository.saveCourse({ id: this.editId, name: name, location: this.location.trim(),
-            start: range.start, end: range.end, teacher: this.teacher.trim(), colorIndex: this.colorIndex });
+          const course: Course = { id: this.editId, name: name, location: this.location.trim(),
+            start: range.start, end: range.end, teacher: this.teacher.trim(), colorIndex: this.colorIndex };
+          if (this.editId === 0 && this.courseRepeatOpen) {
+            let courses: Course[];
+            try {
+              courses = buildRepeatedCourses(course, this.courseRepeatFirst, this.courseRepeatLast,
+                this.courseRepeatPattern);
+            } catch (error) {
+              this.courseRepeatError = (error as Error).message;
+              return;
+            }
+            const result = await repository.saveRepeatedCourses(courses);
+            if (result.added === 0) {
+              this.courseSheetOpen = false;
+              this.message(`所选的 ${result.skipped} 次课程均已存在。`);
+              return;
+            }
+            success = `已添加 ${result.added} 次课程${result.skipped > 0 ? `，跳过 ${result.skipped} 次重复课程` : ''}。`;
+            this.week = startOfBeijingWeek(courses[0].start);
+            await this.refreshAfterEdit(repository, success);
+            return;
+          }
+          await repository.saveCourse(course);
         } else {
           await repository.saveAvailability({ id: this.editId, start: range.start, end: range.end });
         }
@@ -396,7 +536,7 @@ struct Index {
         const newWeek = startOfBeijingWeek(parseBeijing(this.date, '00:00'));
         this.week = newWeek;
       }
-      await this.refreshAfterEdit(repository, '记录已保存。');
+      await this.refreshAfterEdit(repository, success, reminderWarning);
     } catch (error) {
       this.message('记录保存失败，请重试。', true);
       console.error(`Planner record save failed: ${(error as Error).message}`);
@@ -430,14 +570,14 @@ struct Index {
     }
   }
 
-  private async refreshAfterEdit(repository: PlannerRepository, success: string): Promise<void> {
+  private async refreshAfterEdit(repository: PlannerRepository, success: string, warning: boolean = false): Promise<void> {
     const hadPreview = this.previewReady;
     this.previewReady = false;
     this.editorOpen = false;
     this.courseSheetOpen = false; this.taskSheetOpen = false;
     try {
       this.snapshot = await repository.load();
-      this.message(hadPreview ? `${success} 原预览已失效，请重新生成计划。` : success);
+      this.message(hadPreview ? `${success} 原预览已失效，请重新生成计划。` : success, warning);
     } catch (error) {
       this.ready = false;
       this.message('变更已保存，刷新数据失败。请重新加载。', true);
@@ -462,8 +602,9 @@ struct Index {
     this.busy = true;
     try {
       await repository.deleteRecord(kind, id);
+      const warning = kind === RecordKind.Task ? await this.removeTaskReminder(id) : '';
       this.detailId = 0;
-      await this.refreshAfterEdit(repository, '记录已删除。');
+      await this.refreshAfterEdit(repository, warning === '' ? '记录已删除。' : `记录已删除。${warning}`, warning !== '');
     } catch (error) {
       this.message('记录删除失败，请重试。', true);
       console.error(`Planner record delete failed: ${(error as Error).message}`);
@@ -674,6 +815,29 @@ struct Index {
   }
 
   @Builder
+  private taskReminderControls(item: Task) {
+    Column({ space: 8 }) {
+      Text('到期提醒').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      Text(this.reminderLoading ? '正在读取提醒…' : this.reminderLead < 0 ? '暂时无法读取系统日历提醒。' :
+        '由系统日历在截止前发送提醒。').fontSize(13).fontColor($r('app.color.muted'))
+      Row({ space: 8 }) {
+        Column() {
+          ChoiceButton({ label: '关闭', selected: !this.reminderLoading && this.reminderLead === 0,
+            locked: this.busy || this.reminderLoading, onTap: (): void => { this.setTaskReminder(item, 0); } })
+        }.layoutWeight(1)
+        Column() {
+          ChoiceButton({ label: '提前 1 小时', selected: !this.reminderLoading && this.reminderLead === 60,
+            locked: this.busy || this.reminderLoading, onTap: (): void => { this.setTaskReminder(item, 60); } })
+        }.layoutWeight(1)
+        Column() {
+          ChoiceButton({ label: '提前 1 天', selected: !this.reminderLoading && this.reminderLead === 1440,
+            locked: this.busy || this.reminderLoading, onTap: (): void => { this.setTaskReminder(item, 1440); } })
+        }.layoutWeight(1)
+      }.width('100%')
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private taskCard(item: Task, archived: boolean) {
     Column({ space: 7 }) {
       Text(item.name).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
@@ -702,7 +866,8 @@ struct Index {
                     title: '标记为已完成？', message: item.name,
                     primaryButton: { value: '取消', action: (): void => {} },
                     secondaryButton: { value: '完成', action: (): void => {
-                      this.updateData((r: PlannerRepository): Promise<void> => r.completeTask(item.id, Date.now()), '任务已完成。');
+                      this.updateData((r: PlannerRepository): Promise<void> => r.completeTask(item.id, Date.now()),
+                        '任务已完成。', item.id);
                     } }
                   });
                 } })
@@ -710,6 +875,9 @@ struct Index {
           }.width('100%')
         }
         this.recordActions((): void => this.editTask(item), (): void => this.askDelete(RecordKind.Task, item.id, item.name))
+      }
+      if (!archived && item.completedAt == null) {
+        this.taskReminderControls(item)
       }
     }.alignItems(HorizontalAlign.Start).cardSurface()
   }
@@ -956,6 +1124,45 @@ struct Index {
   }
 
   @Builder
+  private courseRepeatFields() {
+    Column({ space: 10 }) {
+      ChoiceButton({ label: this.courseRepeatOpen ? '关闭按周重复' : '按周重复',
+        selected: this.courseRepeatOpen, locked: this.busy, onTap: (): void => this.toggleCourseRepeat() })
+      if (this.courseRepeatOpen) {
+        Text(`沿用所选日期的星期，按本学期第 1～${SEMESTER_WEEK_COUNT} 周录入。`)
+          .fontSize(13).fontColor($r('app.color.muted'))
+        Row({ space: 8 }) {
+          Column() {
+            PlannerField({ label: '起始周', value: this.courseRepeatFirst, numeric: true, locked: this.busy,
+              onValueChange: (value: string): void => { this.courseRepeatFirst = value; this.courseRepeatError = ''; } })
+          }.layoutWeight(1)
+          Column() {
+            PlannerField({ label: '结束周', value: this.courseRepeatLast, numeric: true, locked: this.busy,
+              onValueChange: (value: string): void => { this.courseRepeatLast = value; this.courseRepeatError = ''; } })
+          }.layoutWeight(1)
+        }.width('100%')
+        Row({ space: 8 }) {
+          Column() {
+            ChoiceButton({ label: '每周', selected: this.courseRepeatPattern === CourseRepeat.Every, locked: this.busy,
+              onTap: (): void => { this.courseRepeatPattern = CourseRepeat.Every; this.courseRepeatError = ''; } })
+          }.layoutWeight(1)
+          Column() {
+            ChoiceButton({ label: '单周', selected: this.courseRepeatPattern === CourseRepeat.Odd, locked: this.busy,
+              onTap: (): void => { this.courseRepeatPattern = CourseRepeat.Odd; this.courseRepeatError = ''; } })
+          }.layoutWeight(1)
+          Column() {
+            ChoiceButton({ label: '双周', selected: this.courseRepeatPattern === CourseRepeat.Even, locked: this.busy,
+              onTap: (): void => { this.courseRepeatPattern = CourseRepeat.Even; this.courseRepeatError = ''; } })
+          }.layoutWeight(1)
+        }.width('100%')
+        if (this.courseRepeatError !== '') {
+          Text(this.courseRepeatError).fontSize(13).fontColor($r('app.color.danger'))
+        }
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private editor() {
     Column({ space: 12 }) {
       Text(`${this.editId === 0 ? '新增' : '编辑'}${kindLabel(this.kind)}`)
@@ -995,6 +1202,9 @@ struct Index {
           onChoose: (index: number): void => { this.colorIndex = index; } })
         PlannerField({ label: '地点（选填）', value: this.location, hint: '例如 301 教室', locked: this.busy,
           onValueChange: (value: string): void => { this.location = value; } })
+        if (this.editId === 0) {
+          this.courseRepeatFields()
+        }
       }
       Row({ space: 8 }) {
         Column() {
@@ -1162,8 +1372,12 @@ struct Index {
                   r.pauseFocus(id, Date.now()), ''); },
                 onResume: (id: number): void => { this.updateData((r: PlannerRepository): Promise<void> =>
                   r.resumeFocus(id, Date.now()), ''); },
-                onFinish: (id: number, remaining: number): void => { this.updateData((r: PlannerRepository): Promise<void> =>
-                  r.finishFocus(id, Date.now(), remaining), remaining === 0 ? '专注已记录，任务已完成。' : '专注和剩余耗时已保存。'); } })
+                onFinish: (id: number, remaining: number): void => {
+                  const focus = this.snapshot.activeFocus;
+                  const reminderTaskId = remaining === 0 && focus?.id === id ? focus.taskId : 0;
+                  this.updateData((r: PlannerRepository): Promise<void> => r.finishFocus(id, Date.now(), remaining),
+                    remaining === 0 ? '专注已记录，任务已完成。' : '专注和剩余耗时已保存。', reminderTaskId);
+                } })
             } else {
               ReviewView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
                 onTask: (id: number): void => this.openTask(id) })

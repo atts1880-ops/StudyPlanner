@@ -18,6 +18,12 @@ export interface WeeklyReview {
   totalMs: number;
 }
 
+export interface DailyFocus {
+  dayStart: number;
+  totalMs: number;
+  segments: FocusSegment[];
+}
+
 function byDeadline(left: Task, right: Task): number {
   return left.deadline - right.deadline || right.priority - left.priority || left.id - right.id;
 }
@@ -93,6 +99,26 @@ export function weeklyReview(snapshot: PlannerSnapshot, nowMs: number): WeeklyRe
   }
   review.segments.sort((a: FocusSegment, b: FocusSegment): number => b.startMs - a.startMs);
   return review;
+}
+
+export function dailyFocusTrend(review: WeeklyReview, nowMs: number): DailyFocus[] {
+  const week = startOfBeijingWeek(Math.floor(nowMs / MINUTE_MS));
+  const days: DailyFocus[] = [];
+  for (let dayStart = week; dayStart < week + WEEK_MINUTES; dayStart += DAY_MINUTES) {
+    const day: DailyFocus = { dayStart, totalMs: 0, segments: [] };
+    const startMs = dayStart * MINUTE_MS;
+    const endMs = (dayStart + DAY_MINUTES) * MINUTE_MS;
+    for (const segment of review.segments) {
+      const start = Math.max(startMs, segment.startMs);
+      const end = Math.min(endMs, segment.endMs ?? nowMs);
+      if (end > start) {
+        day.totalMs += end - start;
+        day.segments.push({ sessionId: segment.sessionId, taskId: segment.taskId, startMs: start, endMs: end });
+      }
+    }
+    days.push(day);
+  }
+  return days;
 }
 
 export function focusElapsedMs(segments: FocusSegment[], sessionId: number, nowMs: number): number {

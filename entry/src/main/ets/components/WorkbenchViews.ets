@@ -1,7 +1,7 @@
 import type { ActiveFocus, Course, FocusSegment, PlannerSnapshot, Task } from '../model/PlannerModels';
 import { DAY_MINUTES, MINUTE_MS, formatDate, formatTime, startOfBeijingWeek } from '../logic/BeijingTime';
-import { focusElapsedMs, suggestedRemaining, todaySummary, weeklyReview } from '../logic/Workbench';
-import type { TodaySummary, WeeklyReview } from '../logic/Workbench';
+import { dailyFocusTrend, focusElapsedMs, suggestedRemaining, todaySummary, weeklyReview } from '../logic/Workbench';
+import type { DailyFocus, TodaySummary, WeeklyReview } from '../logic/Workbench';
 import { parseDuration } from '../logic/Validation';
 import { ChoiceButton, PlannerField } from './PlannerControls';
 import { courseColor } from './CourseTimetable';
@@ -476,7 +476,12 @@ enum ReviewGroup { None, Completed, Time, Late, Overdue }
 
 interface ReviewMetric { title: string; value: string; group: ReviewGroup; }
 interface ReviewTasks { items: Task[]; }
-interface ReviewSegments { items: FocusSegment[]; }
+interface ReviewSegments { items: FocusSegment[]; emptyText: string; }
+interface ReviewDay { day: DailyFocus; weekday: string; barWidth: string; }
+interface ReviewTrend { data: FocusTrendData; }
+interface FocusTrendData { days: DailyFocus[]; peakMs: number; }
+
+const REVIEW_WEEKDAYS: string[] = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 
 @Component
 export struct ReviewView {
@@ -485,6 +490,13 @@ export struct ReviewView {
   @Prop busy: boolean = false;
   onTask: (taskId: number) => void = (): void => {};
   @State private openGroup: ReviewGroup = ReviewGroup.None;
+  @State private openDay: number | null = null;
+
+  private focusTrendData(review: WeeklyReview): FocusTrendData {
+    const days = dailyFocusTrend(review, this.nowMs);
+    const peakMs = days.reduce((peak: number, day: DailyFocus): number => Math.max(peak, day.totalMs), 0);
+    return { days, peakMs };
+  }
 
   private weekLabel(): string {
     const monday = startOfBeijingWeek(Math.floor(this.nowMs / MINUTE_MS));
@@ -499,6 +511,17 @@ export struct ReviewView {
     const live = this.snapshot.tasks.find((task: Task): boolean => task.id === id);
     const archived = this.snapshot.archivedTasks.find((task: Task): boolean => task.id === id);
     return live?.name ?? archived?.name ?? '已删除的任务';
+  }
+
+  private barWidth(totalMs: number, peakMs: number): string {
+    return totalMs === 0 ? '0%' : Math.max(1, Math.round(totalMs * 100 / peakMs)) + '%';
+  }
+
+  private dailyDuration(ms: number): string {
+    if (ms === 0) {
+      return '0 分钟';
+    }
+    return ms < 1000 ? '不足 1 秒' : elapsedLabel(ms);
   }
 
   @Builder
@@ -541,7 +564,7 @@ export struct ReviewView {
   @Builder
   private segmentDetails($$: ReviewSegments) {
     if ($$.items.length === 0) {
-      Text('本周还没有专注记录。').fontSize(14).fontColor($r('app.color.muted'))
+      Text($$.emptyText).fontSize(14).fontColor($r('app.color.muted'))
     }
     ForEach($$.items, (segment: FocusSegment) => {
       Column({ space: 4 }) {
@@ -556,6 +579,48 @@ export struct ReviewView {
   }
 
   @Builder
+  private dayRow($$: ReviewDay) {
+    Button({ type: ButtonType.Normal }) {
+      Column({ space: 6 }) {
+        Row({ space: 8 }) {
+          Text($$.weekday).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+          Text(formatDate($$.day.dayStart).substring(5)).fontSize(13).fontColor($r('app.color.muted'))
+          Blank()
+          Text(this.dailyDuration($$.day.totalMs)).fontSize(15).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.accent'))
+          Text(this.openDay === $$.day.dayStart ? '收起' : '明细').fontSize(13).fontColor($r('app.color.muted'))
+        }.width('100%')
+        Stack({ alignContent: Alignment.TopStart }) {
+          Row().width('100%').height(6).borderRadius(3).backgroundColor($r('app.color.line'))
+          if ($$.day.totalMs > 0) {
+            Row().width($$.barWidth).height(6).borderRadius(3).backgroundColor($r('app.color.accent'))
+          }
+        }.width('100%').height(6)
+      }.width('100%').padding({ top: 8, bottom: 8, left: 12, right: 12 })
+    }.width('100%').constraintSize({ minHeight: 48 }).padding(0).borderRadius(10).backgroundColor($r('app.color.field'))
+    .accessibilityText(formatDate($$.day.dayStart) + ' ' + $$.weekday + '，专注 ' +
+      this.dailyDuration($$.day.totalMs) + '，' + (this.openDay === $$.day.dayStart ? '收起明细' : '展开明细'))
+    .enabled(!this.busy).onClick((): void => {
+      this.openDay = this.openDay === $$.day.dayStart ? null : $$.day.dayStart;
+    })
+    if (this.openDay === $$.day.dayStart) {
+      Column({ space: 4 }) {
+        this.segmentDetails({ items: $$.day.segments, emptyText: '当天没有专注记录。' })
+      }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 12, right: 12 })
+    }
+  }
+
+  @Builder
+  private focusTrend($$: ReviewTrend) {
+    Column({ space: 6 }) {
+      ForEach($$.data.days, (day: DailyFocus, index: number) => {
+        this.dayRow({ day, weekday: REVIEW_WEEKDAYS[index], barWidth: this.barWidth(day.totalMs, $$.data.peakMs) })
+      }, (day: DailyFocus): string => day.dayStart + '/' + day.totalMs + '/' +
+        this.barWidth(day.totalMs, $$.data.peakMs))
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
   private content($$: ReviewContent) {
     Column({ space: 14 }) {
       Text(this.weekLabel() + ' · 北京时间').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
@@ -565,8 +630,10 @@ export struct ReviewView {
       }
       this.summaryButton({ title: '实际学习时间', value: elapsedLabel($$.data.totalMs), group: ReviewGroup.Time })
       if (this.openGroup === ReviewGroup.Time) {
-        this.segmentDetails({ items: $$.data.segments })
+        this.segmentDetails({ items: $$.data.segments, emptyText: '本周还没有专注记录。' })
       }
+      Text('每日专注趋势').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+      this.focusTrend({ data: this.focusTrendData($$.data) })
       Text('本周到期的任务').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
       this.summaryButton({ title: '超期完成', value: $$.data.lateCompleted.length + ' 项', group: ReviewGroup.Late })
       if (this.openGroup === ReviewGroup.Late) {

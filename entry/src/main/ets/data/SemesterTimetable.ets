@@ -3,6 +3,7 @@ import { DAY_MINUTES, WEEK_MINUTES, parseBeijing } from '../logic/BeijingTime';
 
 // 9月1日为用户提供的第一周开课日，该周周一为8月31日。
 export const SEMESTER_WEEK_START: number = parseBeijing('2026-08-31', '00:00');
+export const SEMESTER_WEEK_COUNT: number = 19;
 export const SEMESTER_COURSE_SET: string = 'personal-timetable-2026-autumn-v1';
 
 export interface SemesterCourseRule {
@@ -72,7 +73,7 @@ export const SEMESTER_COURSE_RULES: SemesterCourseRule[] = [
 
 export function semesterWeek(weekStart: number): number {
   const week = (weekStart - SEMESTER_WEEK_START) / WEEK_MINUTES + 1;
-  return Number.isInteger(week) && week >= 1 && week <= 19 ? week : 0;
+  return Number.isInteger(week) && week >= 1 && week <= SEMESTER_WEEK_COUNT ? week : 0;
 }
 
 export function buildSemesterCourses(): Course[] {

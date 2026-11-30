@@ -59,6 +59,8 @@ const TASK_COLUMNS: string[] = [
 ];
 
 const BUMP_REVISION = 'UPDATE planner_state SET input_revision = input_revision + 1 WHERE id = 1';
+const INSERT_COURSE = `INSERT INTO courses (name, location, start_minute, end_minute, teacher, color_index)
+  VALUES (?, ?, ?, ?, ?, ?)`;
 
 interface PlanState {
   inputRevision: number;
@@ -67,6 +69,11 @@ interface PlanState {
 }
 
 export interface AvailabilityCopyResult {
+  added: number;
+  skipped: number;
+}
+
+export interface CourseRepeatResult {
   added: number;
   skipped: number;
 }
@@ -158,13 +165,36 @@ export class PlannerRepository {
   async saveCourse(course: Course): Promise<void> {
     const values: relationalStore.ValueType[] = [course.name, course.location, course.start, course.end];
     if (course.id === 0) {
-      await this.writeInput(`INSERT INTO courses (name, location, start_minute, end_minute, teacher, color_index)
-        VALUES (?, ?, ?, ?, ?, ?)`, values.concat([course.teacher ?? '', course.colorIndex ?? 0]));
+      await this.writeInput(INSERT_COURSE, values.concat([course.teacher ?? '', course.colorIndex ?? 0]));
     } else {
       await this.writeInput(`UPDATE courses SET name = ?, location = ?, start_minute = ?, end_minute = ?,
         teacher = COALESCE(?, teacher), color_index = COALESCE(?, color_index) WHERE id = ?`,
         values.concat([course.teacher ?? null, course.colorIndex ?? null, course.id]));
     }
+  }
+
+  async saveRepeatedCourses(courses: Course[]): Promise<CourseRepeatResult> {
+    return this.transaction<CourseRepeatResult>(async (): Promise<CourseRepeatResult> => {
+      const result: CourseRepeatResult = { added: 0, skipped: 0 };
+      for (const course of courses) {
+        if (course.id !== 0 || course.name.trim() === '' || !Number.isInteger(course.start) ||
+          !Number.isInteger(course.end) || course.end <= course.start) {
+          throw new Error('课表中存在无效课程。');
+        }
+        const existing = await this.findMatchingCourseIds(course);
+        if (existing.length > 0) {
+          result.skipped++;
+          continue;
+        }
+        await this.store.executeSql(INSERT_COURSE, [course.name, course.location, course.start, course.end,
+          course.teacher ?? '', course.colorIndex ?? 0]);
+        result.added++;
+      }
+      if (result.added > 0) {
+        await this.store.executeSql(BUMP_REVISION);
+      }
+      return result;
+    });
   }
 
   async importCoursesOnce(setKey: string, courses: Course[]): Promise<number> {
@@ -181,12 +211,9 @@ export class PlannerRepository {
           !Number.isInteger(course.end) || course.end <= course.start) {
           throw new Error('课表中存在无效课程。');
         }
-        const existing = await this.readRows<number>(
-          'SELECT id FROM courses WHERE name = ? AND start_minute = ? AND end_minute = ?',
-          (row: relationalStore.ResultSet): number => row.getLong(0), [course.name, course.start, course.end]);
+        const existing = await this.findMatchingCourseIds(course);
         if (existing.length === 0) {
-          await this.store.executeSql(`INSERT INTO courses (name, location, start_minute, end_minute, teacher, color_index)
-            VALUES (?, ?, ?, ?, ?, ?)`, [course.name, course.location, course.start, course.end,
+          await this.store.executeSql(INSERT_COURSE, [course.name, course.location, course.start, course.end,
             course.teacher ?? '', course.colorIndex ?? 0]);
           added++;
           changed = true;
@@ -203,6 +230,11 @@ export class PlannerRepository {
       }
       return added;
     });
+  }
+
+  private async findMatchingCourseIds(course: Course): Promise<number[]> {
+    return this.readRows<number>('SELECT id FROM courses WHERE name = ? AND start_minute = ? AND end_minute = ?',
+      (row: relationalStore.ResultSet): number => row.getLong(0), [course.name, course.start, course.end]);
   }
 
   async saveTask(task: Task): Promise<void> {
