@@ -62,7 +62,8 @@ const { todaySummary, weeklyReview, dailyFocusTrend, focusElapsedMs, suggestedRe
 const { parseBeijing, formatDate, formatTime, startOfBeijingWeek, MINUTE_MS } =
   await import('../entry/src/main/ets/logic/BeijingTime.ets');
 const { parseDuration, validateRange, validateTaskSchedule } = await import('../entry/src/main/ets/logic/Validation.ets');
-const { Priority, RecordKind, TaskCategory, UnscheduledReason } = await import('../entry/src/main/ets/model/PlannerModels.ets');
+const { PlanLockReason, Priority, RecordKind, TaskCategory, UnscheduledReason } =
+  await import('../entry/src/main/ets/model/PlannerModels.ets');
 const { PlannerRepository } = await import('../entry/src/main/ets/data/PlannerRepository.ets');
 
 const monday = '2026-11-09';
@@ -116,6 +117,102 @@ test('没有空闲时段或时段全在目标周之外时报告未安排', () =>
     equal(result.scheduled.length, 0);
     equal(result.unscheduled[0].reason, UnscheduledReason.NoContinuousSlot);
   }
+});
+
+test('可分段任务使用多个截止前空档并扣除课程，优先选择连续时段', () => {
+  const wednesday = '2026-11-11';
+  const split = { ...task(1, '期末复习', '21:00', 120), deadline: minute('21:00', wednesday),
+    allowSplit: true, remainingMinutes: 90 };
+  const mondayAvailability = { ...free, end: minute('20:00') };
+  const wednesdayAvailability = { id: 2, start: minute('20:00', wednesday), end: minute('22:00', wednesday) };
+  const availability = [mondayAvailability, wednesdayAvailability];
+  const result = generatePlan([course], [split], availability, week, now);
+  deepStrictEqual(result.scheduled.map(({ start, end }) => [start, end]), [
+    [minute('19:00'), minute('19:30')], [minute('20:00', wednesday), minute('21:00', wednesday)]
+  ]);
+  deepStrictEqual(result.unscheduled, []);
+  const legacy = generatePlan([course], [{ ...split, allowSplit: false }], availability, week, now);
+  equal(legacy.scheduled.length, 0);
+  equal(legacy.unscheduled[0].reason, UnscheduledReason.NoContinuousSlot);
+  const contiguous = generatePlan([course], [split], [mondayAvailability,
+    { ...wednesdayAvailability, start: minute('19:30', wednesday) }], week, now);
+  deepStrictEqual(contiguous.scheduled.map(({ start, end }) => [start, end]),
+    [[minute('19:30', wednesday), minute('21:00', wednesday)]]);
+});
+
+test('分段总时间不足时释放试排时段，后续任务仍能占用', () => {
+  const availability = [{ id: 1, start: minute('19:00'), end: minute('19:30') },
+    { id: 2, start: minute('20:00'), end: minute('20:30') }];
+  const split = { ...task(1, '时间不足', '20:30', 75), allowSplit: true };
+  const result = generatePlan([], [split, task(2, '短任务', '21:00', 30)], availability, week, now);
+  deepStrictEqual(result.unscheduled.map(({ taskId, reason }) => [taskId, reason]), [[1, UnscheduledReason.InsufficientTime]]);
+  deepStrictEqual(result.scheduled.map(({ taskId, start, end }) => [taskId, start, end]),
+    [[2, minute('19:00'), minute('19:30')]]);
+});
+
+test('重排优先保留有效锁定，冲突时报告锁定失效并使用新时段', () => {
+  const locked = { taskId: 2, name: '保留时段', start: minute('20:00'), end: minute('20:30'), durationMinutes: 30, locked: true };
+  const previous = { weekStart: week, scheduled: [locked], unscheduled: [] };
+  const items = [task(1, '先截止', '19:45', 45), task(2, locked.name, '21:00', 30)];
+  const preserved = generatePlan([], items, [free], week, now, previous);
+  deepStrictEqual(preserved.scheduled.find(({ taskId }) => taskId === 2), locked);
+
+  const clash = { ...course, start: minute('20:00'), end: minute('20:10') };
+  const moved = generatePlan([clash], items, [free], week, now, previous);
+  deepStrictEqual(moved.lockWarnings, [{ ...locked, reason: PlanLockReason.CourseConflict }]);
+  deepStrictEqual(moved.scheduled.map(({ taskId, start, end, locked: isLocked }) => [taskId, start, end, isLocked]),
+    [[1, minute('19:00'), minute('19:45'), undefined], [2, minute('20:10'), minute('20:40'), undefined]]);
+});
+
+test('保留合法的分段锁定，并将剩余的不足时长列入未安排', () => {
+  const locked = { taskId: 1, name: '已锁定部分', start: minute('19:00'), end: minute('19:30'), durationMinutes: 30, locked: true };
+  const previous = { weekStart: week, scheduled: [locked], unscheduled: [] };
+  const availability = [{ id: 1, start: locked.start, end: locked.end }];
+  const split = { ...task(1, locked.name, '21:00', 90), allowSplit: true };
+  const result = generatePlan([], [split], availability, week, now, previous);
+  deepStrictEqual(result.scheduled, [locked]);
+  deepStrictEqual(result.unscheduled, [{ taskId: 1, name: locked.name, durationMinutes: 60,
+    reason: UnscheduledReason.InsufficientTime }]);
+  const contiguous = generatePlan([], [{ ...split, allowSplit: false }], availability, week, now, previous);
+  deepStrictEqual(contiguous.scheduled, []);
+  deepStrictEqual(contiguous.lockWarnings, [{ ...locked, reason: PlanLockReason.RemainingChanged }]);
+});
+
+test('同周重排比较按任务汇总时段变化，区分新增、时段调整和移除', async () => {
+  const { comparePlanTimes } = await import('../entry/src/main/ets/logic/PlanChanges.ets');
+  const segment = (taskId, start, end) => ({ taskId, name: `任务${taskId}`, start: minute(start), end: minute(end),
+    durationMinutes: minute(end) - minute(start) });
+  const previous = { weekStart: week,
+    scheduled: [segment(1, '19:00', '19:30'), segment(2, '19:30', '20:00'), segment(4, '20:00', '20:15')], unscheduled: [] };
+  const next = { weekStart: week, scheduled: [segment(1, '19:00', '19:30'), segment(3, '19:30', '20:00'),
+    segment(4, '20:00', '20:15'), segment(1, '20:15', '20:45')], unscheduled: [] };
+  const original = structuredClone(previous);
+  const result = comparePlanTimes(previous, next);
+  deepStrictEqual(result.slice().sort((a, b) => a.taskId - b.taskId), [
+    { taskId: 1, name: '任务1', before: [{ start: minute('19:00'), end: minute('19:30') }], after: [
+      { start: minute('19:00'), end: minute('19:30') }, { start: minute('20:15'), end: minute('20:45') }] },
+    { taskId: 2, name: '任务2', before: [{ start: minute('19:30'), end: minute('20:00') }], after: [] },
+    { taskId: 3, name: '任务3', before: [], after: [{ start: minute('19:30'), end: minute('20:00') }] }
+  ]);
+  deepStrictEqual(previous, original);
+  deepStrictEqual(comparePlanTimes(null, next), []);
+  deepStrictEqual(comparePlanTimes({ ...previous, weekStart: week - 7 * 1440 }, next), []);
+});
+
+test('确认前时段已经开始或者未安排任务到期时要求重新排程', async () => {
+  const { hasExpiredPlanPreview } = await import('../entry/src/main/ets/logic/PlanChanges.ets');
+  const pending = [task(1, '复习', '21:00', 30)];
+  const plan = generatePlan([], pending, [free], week, now);
+  const startsAt = plan.scheduled[0].start * MINUTE_MS;
+  equal(hasExpiredPlanPreview(plan, pending, startsAt - 1), false);
+  equal(hasExpiredPlanPreview(plan, pending, startsAt), false);
+  equal(hasExpiredPlanPreview(plan, pending, startsAt + 1), true);
+  const deadline = pending[0].deadline * MINUTE_MS;
+  const unscheduled = generatePlan([], pending, [], week, now);
+  equal(hasExpiredPlanPreview(unscheduled, pending, deadline - 1), false);
+  equal(hasExpiredPlanPreview(unscheduled, pending, deadline), true);
+  const alreadyOverdue = generatePlan([], pending, [], week, deadline);
+  equal(hasExpiredPlanPreview(alreadyOverdue, pending, deadline + 1), false);
 });
 
 test('北京时间周边界与设备时区无关，日期、时段与耗时校验拒绝无效输入', () => {
@@ -221,7 +318,7 @@ test('事务替换计划中途失败后保留上一份结果和版本', async ()
 
 function blankSnapshot() {
   return { courses: [], tasks: [], availability: [], archivedTasks: [], focusSegments: [], activeFocus: null,
-    plan: null, planRevision: -1, inputRevision: 0 };
+    plan: null, planRevision: -1, planGeneration: 0, inputRevision: 0 };
 }
 
 async function withStore(run) {
@@ -234,6 +331,92 @@ async function withStore(run) {
     delete globalThis[storeKey];
   }
 }
+
+test('已保存的同一任务多段排程、剩余时长与锁定在重新打开后保留', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...task(0, '复习', '21:00', 90), allowSplit: true });
+    const initial = await repo.load();
+    const item = initial.tasks[0];
+    equal(item.allowSplit, true);
+    const id = item.id;
+    const first = { taskId: id, name: item.name, durationMinutes: 30, start: minute('19:00'), end: minute('19:30') };
+    const second = { ...first, start: minute('20:00'), end: minute('20:30') };
+    const plan = { weekStart: week, scheduled: [first, second], unscheduled: [{ taskId: id, name: item.name,
+      durationMinutes: 30, reason: UnscheduledReason.InsufficientTime }] };
+    equal(await repo.savePlan(plan, initial.inputRevision), true);
+    const committed = await repo.load();
+    const updateLock = (desired, revision) => repo.setPlanItemLocked(week, id, second.start, second.end, desired, revision);
+    equal(await updateLock(true, committed.inputRevision), true);
+    const reopened = await PlannerRepository.open({});
+    const saved = await reopened.load();
+    deepStrictEqual(saved.plan, { ...plan, scheduled: [first, { ...second, locked: true }] });
+    equal(saved.inputRevision, committed.inputRevision + 1);
+    equal(saved.planRevision, saved.inputRevision);
+    equal(await repo.savePlan(plan, committed.inputRevision), false);
+    equal(await updateLock(true, saved.inputRevision), true);
+    equal((await repo.load()).inputRevision, saved.inputRevision);
+    equal(await repo.setPlanItemLocked(week, id, second.start, second.end + 1, false, saved.inputRevision), false);
+
+    const { allowSplit, ...legacyUpdate } = item;
+    await repo.saveTask({ ...legacyUpdate, name: '改名' });
+    const stale = await reopened.load();
+    equal(stale.tasks[0].allowSplit, true);
+    equal(await updateLock(false, stale.inputRevision), true);
+    const unlocked = await reopened.load();
+    deepStrictEqual(unlocked.plan, plan);
+    equal(unlocked.planRevision, saved.planRevision);
+    await repo.saveTask({ ...legacyUpdate, allowSplit: false });
+    equal((await reopened.load()).tasks[0].allowSplit ?? false, false);
+  });
+});
+
+test('课程占用锁定时段后，重排保留原计划直到确认写入', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    const laterDate = '2026-11-11';
+    await repo.saveTask({ ...task(0, '复习', '21:00', 90), deadline: minute('21:00', laterDate), allowSplit: true });
+    await repo.saveAvailability({ id: 0, start: minute('19:00'), end: minute('19:30') });
+    await repo.saveAvailability({ id: 0, start: minute('20:00', laterDate), end: minute('21:00', laterDate) });
+    const initial = await repo.load();
+    const plan = generatePlan(initial.courses, initial.tasks, initial.availability, week, now);
+    equal(plan.scheduled.length, 2);
+    equal(await repo.savePlan(plan, initial.inputRevision), true);
+    const lockedSlot = plan.scheduled[0];
+    equal(await repo.setPlanItemLocked(week, lockedSlot.taskId, lockedSlot.start, lockedSlot.end, true,
+      initial.inputRevision), true);
+
+    await repo.saveCourse({ ...course, id: 0, start: lockedSlot.start, end: lockedSlot.end });
+    const changed = await repo.load();
+    const preview = generatePlan(changed.courses, changed.tasks, changed.availability, week, now, changed.plan);
+    equal(preview.lockWarnings[0].reason, PlanLockReason.CourseConflict);
+    deepStrictEqual(preview.scheduled, []);
+    equal(preview.unscheduled[0].durationMinutes, 90);
+    deepStrictEqual((await repo.load()).plan, changed.plan);
+    equal(changed.plan.scheduled[0].locked, true);
+
+    equal(await repo.savePlan(preview, changed.inputRevision), true);
+    const reopened = await PlannerRepository.open({});
+    const applied = await reopened.load();
+    deepStrictEqual(applied.plan, { weekStart: week, scheduled: [], unscheduled: preview.unscheduled });
+    equal(applied.planRevision, applied.inputRevision);
+  });
+});
+
+test('同一输入版本的旧预览不能覆盖另一份已确认的计划', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    const baseline = await repo.load();
+    const early = { weekStart: week, scheduled: [], unscheduled: [] };
+    const later = { ...early, weekStart: week + 7 * 1440 };
+    equal(await repo.savePlan(later, baseline.inputRevision, baseline.planGeneration), true);
+    equal(await repo.savePlan(early, baseline.inputRevision, baseline.planGeneration), false);
+    const snapshot = await repo.load();
+    equal(snapshot.inputRevision, baseline.inputRevision);
+    equal(snapshot.planGeneration, baseline.planGeneration + 1);
+    deepStrictEqual(snapshot.plan, later);
+  });
+});
 
 test('排程设置拒绝无效截止日期、时刻和预计耗时', () => {
   const invalidDate = validateTaskSchedule('2026-02-29', '17:00', '90');
@@ -611,6 +794,21 @@ test('今日仅列本周已确认安排、未来 48 小时截止和未安排的�
   deepStrictEqual(result.scheduled.map((item) => item.taskId), [3]);
   deepStrictEqual(result.upcoming.map((item) => item.id), [1, 3, 5]);
   deepStrictEqual(result.unscheduled.map((item) => item.id), [4, 1, 5, 6]);
+});
+
+test('今日显示同一任务的全部当日时段与尚未安排的剩余时间', () => {
+  const item = { ...task(1, '分段复习', '21:00', 90), allowSplit: true };
+  const scheduled = [{ taskId: 1, name: item.name, durationMinutes: 30,
+    start: minute('19:00'), end: minute('19:30'), locked: true },
+  { taskId: 1, name: item.name, durationMinutes: 30, start: minute('20:00'), end: minute('20:30') }];
+  const snapshot = blankSnapshot();
+  snapshot.tasks = [item];
+  snapshot.plan = { weekStart: week, scheduled, unscheduled: [{ taskId: 1, name: item.name,
+    durationMinutes: 30, reason: UnscheduledReason.InsufficientTime }] };
+  const summary = todaySummary(snapshot, now);
+  deepStrictEqual(summary.scheduled, scheduled);
+  deepStrictEqual(summary.unscheduled.map(({ id }) => id), [1]);
+  equal(summary.unscheduledMinutes.get(item.id), 30);
 });
 
 test('专注结算写入失败可重试，并发确认完成只计一次', async () => {

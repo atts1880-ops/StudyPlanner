@@ -1,9 +1,18 @@
 import type { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 import { WEEK_MINUTES } from '../logic/BeijingTime';
-import { RecordKind, TaskCategory, UnscheduledReason } from '../model/PlannerModels';
+import { RecordKind, TaskCategory } from '../model/PlannerModels';
 import type { ActiveFocus, Availability, Course, FocusSegment, PlanResult, PlannerSnapshot, Priority, ScheduledTask, Task,
-  TimeRange, UnscheduledTask } from '../model/PlannerModels';
+  TimeRange, UnscheduledReason, UnscheduledTask } from '../model/PlannerModels';
+
+const CREATE_PLAN_ITEMS = `CREATE TABLE IF NOT EXISTS plan_items (
+  task_id INTEGER NOT NULL, name TEXT NOT NULL, duration INTEGER NOT NULL, row_order INTEGER NOT NULL,
+  start_minute INTEGER, end_minute INTEGER, reason TEXT NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+  CHECK ((reason = '' AND start_minute IS NOT NULL AND end_minute IS NOT NULL AND end_minute > start_minute)
+      OR (reason IN ('overdue', 'no_continuous_slot', 'insufficient_time') AND start_minute IS NULL
+        AND end_minute IS NULL AND locked = 0))
+)`;
 
 const SCHEMA: string[] = [
   `CREATE TABLE IF NOT EXISTS courses (
@@ -21,14 +30,9 @@ const SCHEMA: string[] = [
   )`,
   `CREATE TABLE IF NOT EXISTS planner_state (
     id INTEGER PRIMARY KEY CHECK (id = 1), input_revision INTEGER NOT NULL,
-    plan_week INTEGER, plan_revision INTEGER
+    plan_week INTEGER, plan_revision INTEGER, plan_generation INTEGER NOT NULL DEFAULT 0
   )`,
-  `CREATE TABLE IF NOT EXISTS plan_items (
-    task_id INTEGER PRIMARY KEY, name TEXT NOT NULL, duration INTEGER NOT NULL, row_order INTEGER NOT NULL,
-    start_minute INTEGER, end_minute INTEGER, reason TEXT NOT NULL,
-    CHECK ((reason = '' AND start_minute IS NOT NULL AND end_minute IS NOT NULL AND end_minute > start_minute)
-        OR (reason IN ('overdue', 'no_continuous_slot') AND start_minute IS NULL AND end_minute IS NULL))
-  )`,
+  CREATE_PLAN_ITEMS,
   'INSERT OR IGNORE INTO planner_state (id, input_revision) VALUES (1, 0)',
   `CREATE TABLE IF NOT EXISTS focus_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES tasks(id),
@@ -55,7 +59,8 @@ const TASK_COLUMNS: string[] = [
   'remaining_minutes INTEGER CHECK (remaining_minutes BETWEEN 0 AND 1440)',
   'completed_at INTEGER',
   'archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1))',
-  'color_index INTEGER NOT NULL DEFAULT 0 CHECK (color_index BETWEEN 0 AND 7)'
+  'color_index INTEGER NOT NULL DEFAULT 0 CHECK (color_index BETWEEN 0 AND 7)',
+  'allow_split INTEGER NOT NULL DEFAULT 0 CHECK (allow_split IN (0, 1))'
 ];
 
 const BUMP_REVISION = 'UPDATE planner_state SET input_revision = input_revision + 1 WHERE id = 1';
@@ -65,6 +70,7 @@ const INSERT_COURSE = `INSERT INTO courses (name, location, start_minute, end_mi
 interface PlanState {
   inputRevision: number;
   planRevision: number;
+  planGeneration: number;
   weekStart: number | null;
 }
 
@@ -112,6 +118,24 @@ export class PlannerRepository {
           await store.executeSql('ALTER TABLE tasks ADD COLUMN ' + definition);
         }
       }
+      const stateColumns = await repository.readRows<string>('PRAGMA table_info(planner_state)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      if (!stateColumns.includes('plan_generation')) {
+        await store.executeSql('ALTER TABLE planner_state ADD COLUMN plan_generation INTEGER NOT NULL DEFAULT 0');
+      }
+      const planColumns = await repository.readRows<string>('PRAGMA table_info(plan_items)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      if (!planColumns.includes('locked')) {
+        await store.executeSql('ALTER TABLE plan_items RENAME TO plan_items_legacy');
+        await store.executeSql(CREATE_PLAN_ITEMS);
+        await store.executeSql(`INSERT INTO plan_items (task_id, name, duration, row_order, start_minute, end_minute, reason)
+          SELECT task_id, name, duration, row_order, start_minute, end_minute, reason FROM plan_items_legacy`);
+        await store.executeSql('DROP TABLE plan_items_legacy');
+      }
+      await store.executeSql(`CREATE UNIQUE INDEX IF NOT EXISTS plan_scheduled_task_start
+        ON plan_items (task_id, start_minute) WHERE reason = ''`);
+      await store.executeSql(`CREATE UNIQUE INDEX IF NOT EXISTS plan_unscheduled_task
+        ON plan_items (task_id) WHERE reason <> ''`);
     });
     return repository;
   }
@@ -147,19 +171,26 @@ export class PlannerRepository {
     return {
       courses: courses, tasks: tasks, archivedTasks: archivedTasks, availability: availability,
       activeFocus: activeFocus, focusSegments: focusSegments,
-      inputRevision: state.inputRevision, planRevision: state.planRevision, plan: plan
+      inputRevision: state.inputRevision, planRevision: state.planRevision, planGeneration: state.planGeneration, plan: plan
     };
   }
 
   private async readTasks(archived: boolean): Promise<Task[]> {
     return this.readRows<Task>(
-      `SELECT id, name, deadline, duration, priority, category, COALESCE(remaining_minutes, duration), completed_at, color_index
+      `SELECT id, name, deadline, duration, priority, category, COALESCE(remaining_minutes, duration), completed_at,
+        color_index, allow_split
         FROM tasks WHERE archived = ? ORDER BY deadline, priority DESC, id`,
-      (row: relationalStore.ResultSet): Task => ({
-        id: row.getLong(0), name: row.getString(1), deadline: row.getLong(2), durationMinutes: row.getLong(3),
-        priority: row.getLong(4) as Priority, category: row.getLong(5) as TaskCategory, remainingMinutes: row.getLong(6),
-        completedAt: row.isColumnNull(7) ? null : row.getLong(7), colorIndex: row.getLong(8)
-      }), [archived ? 1 : 0]);
+      (row: relationalStore.ResultSet): Task => {
+        const task: Task = {
+          id: row.getLong(0), name: row.getString(1), deadline: row.getLong(2), durationMinutes: row.getLong(3),
+          priority: row.getLong(4) as Priority, category: row.getLong(5) as TaskCategory, remainingMinutes: row.getLong(6),
+          completedAt: row.isColumnNull(7) ? null : row.getLong(7), colorIndex: row.getLong(8)
+        };
+        if (row.getLong(9) === 1) {
+          task.allowSplit = true;
+        }
+        return task;
+      }, [archived ? 1 : 0]);
   }
 
   async saveCourse(course: Course): Promise<void> {
@@ -249,9 +280,10 @@ export class PlannerRepository {
       if (task.remainingMinutes === 0) {
         throw new Error('新任务的剩余耗时至少为 1 分钟。');
       }
-      await this.writeInput(`INSERT INTO tasks (name, deadline, duration, priority, category, remaining_minutes, color_index)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`, [task.name, task.deadline, task.durationMinutes, task.priority,
-        task.category ?? TaskCategory.Unclassified, task.remainingMinutes ?? task.durationMinutes, task.colorIndex ?? 0]);
+      await this.writeInput(`INSERT INTO tasks (name, deadline, duration, priority, category, remaining_minutes,
+        color_index, allow_split) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [task.name, task.deadline, task.durationMinutes,
+        task.priority, task.category ?? TaskCategory.Unclassified, task.remainingMinutes ?? task.durationMinutes,
+        task.colorIndex ?? 0, task.allowSplit ? 1 : 0]);
       return;
     }
     await this.transaction(async (): Promise<void> => {
@@ -259,14 +291,16 @@ export class PlannerRepository {
       if (!completed && task.remainingMinutes === 0) {
         throw new Error('待完成任务的剩余耗时至少为 1 分钟。');
       }
+      const allowSplit = task.allowSplit === undefined ? null : Number(task.allowSplit);
       await this.store.executeSql(`UPDATE tasks SET name = ?, deadline = ?, duration = ?, priority = ?,
-        category = COALESCE(?, category), color_index = COALESCE(?, color_index),
+        category = COALESCE(?, category), color_index = COALESCE(?, color_index), allow_split = COALESCE(?, allow_split),
         remaining_minutes = CASE WHEN completed_at IS NOT NULL THEN 0
           ELSE COALESCE(?, CASE WHEN remaining_minutes = duration
             AND NOT EXISTS (SELECT 1 FROM focus_sessions WHERE focus_sessions.task_id = tasks.id)
             THEN ? ELSE remaining_minutes END, ?) END
         WHERE id = ? AND archived = 0`, [task.name, task.deadline, task.durationMinutes, task.priority,
-        task.category ?? null, task.colorIndex ?? null, task.remainingMinutes ?? null, task.durationMinutes, task.durationMinutes, task.id]);
+        task.category ?? null, task.colorIndex ?? null, allowSplit, task.remainingMinutes ?? null, task.durationMinutes,
+        task.durationMinutes, task.id]);
       await this.store.executeSql(BUMP_REVISION);
     });
   }
@@ -326,27 +360,53 @@ export class PlannerRepository {
     }
   }
 
-  async savePlan(plan: PlanResult, expectedRevision: number): Promise<boolean> {
+  async savePlan(plan: PlanResult, expectedRevision: number, expectedPlanGeneration?: number): Promise<boolean> {
     return this.transaction<boolean>(async (): Promise<boolean> => {
       const state = await this.readState();
-      if (state.inputRevision !== expectedRevision) {
+      if (state.inputRevision !== expectedRevision ||
+        (expectedPlanGeneration !== undefined && state.planGeneration !== expectedPlanGeneration)) {
         return false;
       }
 
       await this.store.executeSql('DELETE FROM plan_items');
       let rowOrder = 0;
       const insert = `INSERT INTO plan_items
-        (task_id, name, duration, row_order, start_minute, end_minute, reason) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+        (task_id, name, duration, row_order, start_minute, end_minute, reason, locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
       for (const task of plan.scheduled) {
         await this.store.executeSql(insert, [task.taskId, task.name, task.durationMinutes,
-          rowOrder++, task.start, task.end, '']);
+          rowOrder++, task.start, task.end, '', task.locked ? 1 : 0]);
       }
       for (const task of plan.unscheduled) {
         await this.store.executeSql(insert, [task.taskId, task.name, task.durationMinutes,
-          rowOrder++, null, null, task.reason]);
+          rowOrder++, null, null, task.reason, 0]);
       }
-      await this.store.executeSql('UPDATE planner_state SET plan_week = ?, plan_revision = ? WHERE id = 1',
+      await this.store.executeSql(`UPDATE planner_state SET plan_week = ?, plan_revision = ?,
+        plan_generation = plan_generation + 1 WHERE id = 1`,
         [plan.weekStart, expectedRevision]);
+      return true;
+    });
+  }
+
+  async setPlanItemLocked(weekStart: number, taskId: number, start: number, end: number, locked: boolean,
+    expectedRevision: number): Promise<boolean> {
+    return this.transaction<boolean>(async (): Promise<boolean> => {
+      const state = await this.readState();
+      if (state.weekStart !== weekStart || state.inputRevision !== expectedRevision) {
+        return false;
+      }
+      const segment = "task_id = ? AND start_minute = ? AND end_minute = ? AND reason = ''";
+      const rows = await this.readRows<number>('SELECT locked FROM plan_items WHERE ' + segment,
+        (row: relationalStore.ResultSet): number => row.getLong(0), [taskId, start, end]);
+      if (rows.length === 0) {
+        return false;
+      }
+      const value = locked ? 1 : 0;
+      if (rows[0] !== value) {
+        await this.store.executeSql('UPDATE plan_items SET locked = ? WHERE ' + segment, [value, taskId, start, end]);
+        await this.store.executeSql(`UPDATE planner_state SET input_revision = input_revision + 1,
+          plan_revision = CASE WHEN plan_revision = input_revision THEN input_revision + 1 ELSE plan_revision END
+          WHERE id = 1`);
+      }
       return true;
     });
   }
@@ -497,10 +557,10 @@ export class PlannerRepository {
 
   private async readState(): Promise<PlanState> {
     const rows = await this.readRows<PlanState>(
-      'SELECT input_revision, plan_revision, plan_week FROM planner_state WHERE id = 1',
+      'SELECT input_revision, plan_revision, plan_week, plan_generation FROM planner_state WHERE id = 1',
       (row: relationalStore.ResultSet): PlanState => ({
         inputRevision: row.getLong(0), planRevision: row.isColumnNull(1) ? -1 : row.getLong(1),
-        weekStart: row.isColumnNull(2) ? null : row.getLong(2)
+        weekStart: row.isColumnNull(2) ? null : row.getLong(2), planGeneration: row.getLong(3)
       })
     );
     if (rows.length !== 1) {
@@ -511,18 +571,24 @@ export class PlannerRepository {
 
   private async readPlan(weekStart: number): Promise<PlanResult> {
     const scheduled = await this.readRows<ScheduledTask>(
-      "SELECT task_id, name, duration, start_minute, end_minute FROM plan_items WHERE reason = '' ORDER BY row_order",
-      (row: relationalStore.ResultSet): ScheduledTask => ({
-        taskId: row.getLong(0), name: row.getString(1), durationMinutes: row.getLong(2),
-        start: row.getLong(3), end: row.getLong(4)
-      })
+      `SELECT task_id, name, duration, start_minute, end_minute, locked FROM plan_items
+        WHERE reason = '' ORDER BY row_order`,
+      (row: relationalStore.ResultSet): ScheduledTask => {
+        const task: ScheduledTask = {
+          taskId: row.getLong(0), name: row.getString(1), durationMinutes: row.getLong(2),
+          start: row.getLong(3), end: row.getLong(4)
+        };
+        if (row.getLong(5) === 1) {
+          task.locked = true;
+        }
+        return task;
+      }
     );
     const unscheduled = await this.readRows<UnscheduledTask>(
       "SELECT task_id, name, duration, reason FROM plan_items WHERE reason <> '' ORDER BY row_order",
       (row: relationalStore.ResultSet): UnscheduledTask => ({
         taskId: row.getLong(0), name: row.getString(1), durationMinutes: row.getLong(2),
-        reason: row.getString(3) === UnscheduledReason.Overdue ?
-          UnscheduledReason.Overdue : UnscheduledReason.NoContinuousSlot
+        reason: row.getString(3) as UnscheduledReason
       })
     );
     return { weekStart: weekStart, scheduled: scheduled, unscheduled: unscheduled };

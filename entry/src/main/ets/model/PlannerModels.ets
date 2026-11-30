@@ -35,6 +35,7 @@ export interface Task {
   priority: Priority;
   category?: TaskCategory;
   remainingMinutes?: number;
+  allowSplit?: boolean;
   completedAt?: number | null;
   colorIndex?: number;
 }
@@ -59,11 +60,13 @@ export interface ScheduledTask extends TimeRange {
   taskId: number;
   name: string;
   durationMinutes: number;
+  locked?: boolean;
 }
 
 export enum UnscheduledReason {
   Overdue = 'overdue',
-  NoContinuousSlot = 'no_continuous_slot'
+  NoContinuousSlot = 'no_continuous_slot',
+  InsufficientTime = 'insufficient_time'
 }
 
 export interface UnscheduledTask {
@@ -73,10 +76,24 @@ export interface UnscheduledTask {
   reason: UnscheduledReason;
 }
 
+export enum PlanLockReason {
+  TaskUnavailable,
+  Past,
+  CourseConflict,
+  OutsideAvailability,
+  AfterDeadline,
+  RemainingChanged
+}
+
+export interface PlanLockWarning extends ScheduledTask {
+  reason: PlanLockReason;
+}
+
 export interface PlanResult {
   weekStart: number;
   scheduled: ScheduledTask[];
   unscheduled: UnscheduledTask[];
+  lockWarnings?: PlanLockWarning[];
 }
 
 export interface PlannerSnapshot {
@@ -88,6 +105,7 @@ export interface PlannerSnapshot {
   availability: Availability[];
   inputRevision: number;
   planRevision: number;
+  planGeneration: number;
   plan: PlanResult | null;
 }
 

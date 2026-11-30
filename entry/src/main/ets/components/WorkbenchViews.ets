@@ -1,4 +1,4 @@
-import type { ActiveFocus, Course, FocusSegment, PlannerSnapshot, Task } from '../model/PlannerModels';
+import type { ActiveFocus, Course, FocusSegment, PlannerSnapshot, ScheduledTask, Task } from '../model/PlannerModels';
 import { DAY_MINUTES, MINUTE_MS, formatDate, formatTime, startOfBeijingWeek } from '../logic/BeijingTime';
 import { dailyFocusTrend, focusElapsedMs, suggestedRemaining, todaySummary, weeklyReview } from '../logic/Workbench';
 import type { DailyFocus, TodaySummary, WeeklyReview } from '../logic/Workbench';
@@ -7,7 +7,7 @@ import { ChoiceButton, PlannerField } from './PlannerControls';
 import { courseColor } from './CourseTimetable';
 
 function emptySnapshot(): PlannerSnapshot {
-  return { courses: [], tasks: [], archivedTasks: [], availability: [], inputRevision: 0, planRevision: -1,
+  return { courses: [], tasks: [], archivedTasks: [], availability: [], inputRevision: 0, planRevision: -1, planGeneration: 0,
     plan: null, activeFocus: null, focusSegments: [] };
 }
 
@@ -40,24 +40,6 @@ function taskKey(t: Task): string {
   return t.id + '/' + t.name + '/' + t.deadline + '/' + t.durationMinutes + '/' + t.remainingMinutes + '/' + t.completedAt;
 }
 
-interface AgendaItem {
-  id: number;
-  start: number;
-  end: number;
-  name: string;
-  detail: string;
-  isCourse: boolean;
-}
-
-function dailyAgenda(summary: TodaySummary): AgendaItem[] {
-  const list: AgendaItem[] = [];
-  for (const task of summary.scheduled) {
-    list.push({ id: task.taskId, start: task.start, end: task.end, name: task.name,
-      detail: '学习安排 · ' + task.durationMinutes + ' 分钟', isCourse: false });
-  }
-  return list.sort((a: AgendaItem, b: AgendaItem): number => a.start - b.start || a.end - b.end || a.id - b.id);
-}
-
 interface TodayContent { data: TodaySummary; review: WeeklyReview; }
 interface ReviewContent { data: WeeklyReview; }
 interface FocusContent { focus: ActiveFocus; }
@@ -78,7 +60,7 @@ export struct TodayView {
   onTask: (taskId: number) => void = (): void => {};
 
   @Builder
-  private agendaRow(item: AgendaItem) {
+  private agendaRow(item: ScheduledTask) {
     Row({ space: 12 }) {
       Column({ space: 4 }) {
         Text(formatTime(item.start)).fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
@@ -86,25 +68,27 @@ export struct TodayView {
       }.width(54).alignItems(HorizontalAlign.Start)
       Column({ space: 4 }) {
         Text(item.name).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        Text(item.detail).fontSize(14).fontColor($r('app.color.muted'))
+        Text('学习安排 · ' + (item.end - item.start) + ' 分钟' + (item.locked ? ' · 已锁定' : ''))
+          .fontSize(14).fontColor($r('app.color.muted'))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      if (!item.isCourse) {
-        Button(this.snapshot.activeFocus?.taskId === item.id ? '查看专注' : '专注', { type: ButtonType.Normal })
-          .fontSize(14).fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent'))
-          .borderRadius(10).constraintSize({ minHeight: 48 }).accessibilityText('专注：' + item.name)
-          .enabled(!this.busy && (this.snapshot.activeFocus === null || this.snapshot.activeFocus.taskId === item.id))
-          .onClick((): void => this.onStart(item.id))
-      }
+      Button(this.snapshot.activeFocus?.taskId === item.taskId ? '查看专注' : '专注', { type: ButtonType.Normal })
+        .fontSize(14).fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent'))
+        .borderRadius(10).constraintSize({ minHeight: 48 }).accessibilityText('专注：' + item.name)
+        .enabled(!this.busy && (this.snapshot.activeFocus === null || this.snapshot.activeFocus.taskId === item.taskId))
+        .onClick((): void => this.onStart(item.taskId))
     }.width('100%').padding({ top: 8, bottom: 8 })
   }
 
   @Builder
-  private taskRow(item: Task) {
+  private taskRow(item: Task, unscheduledMinutes: number) {
     Button({ type: ButtonType.Normal }) {
       Column({ space: 4 }) {
         Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
         Text(formatDate(item.deadline) + ' 截止')
           .fontSize(14).fontColor($r('app.color.muted'))
+        if (unscheduledMinutes > 0) {
+          Text(unscheduledMinutes + ' 分钟未安排').fontSize(14).fontColor($r('app.color.muted'))
+        }
       }.width('100%').alignItems(HorizontalAlign.Start)
     }.width('100%').padding(10).constraintSize({ minHeight: 48 })
     .borderRadius(10).backgroundColor($r('app.color.field')).enabled(!this.busy)
@@ -267,9 +251,9 @@ export struct TodayView {
       if ($$.data.scheduled.length === 0) {
         Text('今天还没有已确认的学习安排。').fontSize(14).fontColor($r('app.color.muted')).padding({ top: 8, bottom: 8 })
       }
-      ForEach(dailyAgenda($$.data), (item: AgendaItem) => { this.agendaRow(item) },
-        (item: AgendaItem): string => String(item.isCourse) + '/' + item.id + '/' + item.name +
-          '/' + item.start + '/' + item.end + '/' + item.detail)
+      ForEach($$.data.scheduled, (item: ScheduledTask) => { this.agendaRow(item) },
+        (item: ScheduledTask): string => item.taskId + '/' + item.name + '/' + item.start + '/' + item.end +
+          '/' + item.locked)
       if (!$$.data.hasWeekPlan || $$.data.stale) {
         ChoiceButton({ label: $$.data.stale ? '更新周计划' : '生成本周计划', locked: this.busy,
           selected: true, onTap: this.onPlan })
@@ -289,7 +273,7 @@ export struct TodayView {
         if ($$.data.upcoming.length === 0) {
           Text('未来 48 小时没有到期任务。').fontSize(14).fontColor($r('app.color.muted'))
         }
-        ForEach($$.data.upcoming, (item: Task) => { this.taskRow(item) }, taskKey)
+        ForEach($$.data.upcoming, (item: Task) => { this.taskRow(item, 0) }, taskKey)
       }.alignItems(HorizontalAlign.Start).workbenchSurface()
       Column({ space: 12 }) {
         Text('本周未安排').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
@@ -297,7 +281,9 @@ export struct TodayView {
           Text($$.data.hasWeekPlan ? '当前没有未安排的任务。' : '确认周计划后，在这里查看未安排的任务。')
             .fontSize(14).fontColor($r('app.color.muted'))
         }
-        ForEach($$.data.unscheduled, (item: Task) => { this.taskRow(item) }, taskKey)
+        ForEach($$.data.unscheduled, (item: Task) => {
+          this.taskRow(item, $$.data.unscheduledMinutes.get(item.id) ?? 0)
+        }, (item: Task): string => taskKey(item) + '/' + $$.data.unscheduledMinutes.get(item.id))
       }.alignItems(HorizontalAlign.Start).workbenchSurface()
     }.width('100%')
   }

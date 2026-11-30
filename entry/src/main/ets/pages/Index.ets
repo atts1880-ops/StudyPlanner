@@ -8,12 +8,14 @@ import type { CourseGroup } from '../logic/Timetable';
 import { buildSemesterCourses, semesterWeek, SEMESTER_COURSE_SET, SEMESTER_WEEK_COUNT } from '../data/SemesterTimetable';
 import { PlannerRepository } from '../data/PlannerRepository';
 import { TaskReminders } from '../data/TaskReminders';
-import { currentMinute, DAY_MINUTES, formatDate, formatTime, parseBeijing,
+import { currentMinute, DAY_MINUTES, formatDate, formatTime, MINUTE_MS, parseBeijing,
   startOfBeijingWeek, WEEK_MINUTES } from '../logic/BeijingTime';
 import { buildRepeatedCourses, CourseRepeat } from '../logic/CourseRepeat';
+import { comparePlanTimes, hasExpiredPlanPreview } from '../logic/PlanChanges';
+import type { PlanTimeChange } from '../logic/PlanChanges';
 import { generatePlan } from '../logic/Scheduler';
 import { validateRange, validateTaskSchedule } from '../logic/Validation';
-import { Availability, Course, PlanResult, PlannerSnapshot, Priority, RecordKind,
+import { Availability, Course, PlanLockReason, PlanLockWarning, PlanResult, PlannerSnapshot, Priority, RecordKind,
   ScheduledTask, Task, TimeRange, TaskCategory, UnscheduledReason, UnscheduledTask } from '../model/PlannerModels';
 
 enum Page { Today, Tasks, Week, Focus, Review }
@@ -34,12 +36,13 @@ const FOCUS_MENU: MenuItem[] = [
 
 function emptySnapshot(): PlannerSnapshot {
   return { courses: [], tasks: [], archivedTasks: [], availability: [], inputRevision: 0,
-    planRevision: -1, plan: null, activeFocus: null, focusSegments: [] };
+    planRevision: -1, planGeneration: 0, plan: null, activeFocus: null, focusSegments: [] };
 }
 
 interface PlanView {
   plan: PlanResult;
   heading: string;
+  canLock: boolean;
 }
 
 function emptyPlan(): PlanResult {
@@ -59,6 +62,30 @@ function rangeLabel(start: number, end: number): string {
   return `${startDate}  ${formatTime(start)}–${startDate === endDate ? '' : `${endDate}  `}${formatTime(end)}`;
 }
 
+function lockReasonLabel(reason: PlanLockReason): string {
+  switch (reason) {
+    case PlanLockReason.TaskUnavailable: return '任务已完成或删除';
+    case PlanLockReason.Past: return '时段已经开始或过去';
+    case PlanLockReason.CourseConflict: return '与课程时间冲突';
+    case PlanLockReason.OutsideAvailability: return '当前可学习时间无法容纳该时段';
+    case PlanLockReason.AfterDeadline: return '时段超过任务截止时间';
+    case PlanLockReason.RemainingChanged: return '剩余耗时或分段设置已变更';
+  }
+}
+
+function unscheduledReasonLabel(reason: UnscheduledReason): string {
+  switch (reason) {
+    case UnscheduledReason.Overdue: return '截止时间已过';
+    case UnscheduledReason.InsufficientTime: return '本周截止前可用时长不足';
+    case UnscheduledReason.NoContinuousSlot: return '本周截止前缺少足够的连续空档';
+  }
+}
+
+function planRangesLabel(ranges: TimeRange[]): string {
+  return ranges.length > 0 ? ranges.map((range: TimeRange): string => rangeLabel(range.start, range.end)).join('\n') :
+    '未安排';
+}
+
 @Styles function cardSurface() {
   .width('100%')
   .padding(16)
@@ -75,6 +102,7 @@ struct Index {
   private reminderRead: number = 0;
   private clock: number = -1;
   private previewRevision: number = 0;
+  private previewPlanGeneration: number = 0;
   private scroller: Scroller = new Scroller();
   @State drawerOpen: boolean = false;
   @State busy: boolean = false;
@@ -85,6 +113,7 @@ struct Index {
   @State kind: RecordKind = RecordKind.Course;
   @State week: number = startOfBeijingWeek(currentMinute());
   @State preview: PlanResult = emptyPlan();
+  @State previewChanges: PlanTimeChange[] = [];
   @State previewReady: boolean = false;
   @State completedList: boolean = false;
   @State detailId: number = 0;
@@ -114,6 +143,7 @@ struct Index {
   @State endTime: string = '';
   @State duration: string = '';
   @State priority: Priority = Priority.Normal;
+  @State allowSplit: boolean = false;
   @State category: TaskCategory = TaskCategory.Assignment;
   @State nameError: string = '';
   @State dateError: string = '';
@@ -318,7 +348,8 @@ struct Index {
       const reminderWarning = await this.removeTaskReminder(removeReminderFor);
       try {
         const snapshot = await repository.load();
-        if (this.previewReady && this.previewRevision !== snapshot.inputRevision) {
+        if (this.previewReady && (this.previewRevision !== snapshot.inputRevision ||
+          this.previewPlanGeneration !== snapshot.planGeneration)) {
           this.previewReady = false;
         }
         this.snapshot = snapshot;
@@ -377,6 +408,7 @@ struct Index {
     this.endTime = this.kind === RecordKind.Task ? '23:59' : '';
     this.duration = this.kind === RecordKind.Task ? '60' : '';
     this.priority = Priority.Normal;
+    this.allowSplit = false;
     this.category = TaskCategory.Unclassified;
     this.clearFieldErrors();
     this.courseSheetOpen = this.kind === RecordKind.Course;
@@ -426,6 +458,7 @@ struct Index {
     this.endTime = formatTime(item.deadline);
     this.duration = `${item.durationMinutes}`;
     this.priority = item.priority;
+    this.allowSplit = item.allowSplit === true;
     this.colorIndex = item.colorIndex ?? 0;
     this.category = item.category ?? TaskCategory.Unclassified;
   }
@@ -477,7 +510,7 @@ struct Index {
         }
         const task: Task = { id: this.editId, name: name, deadline: schedule.deadline,
           durationMinutes: schedule.durationMinutes, priority: this.priority, category: this.category,
-          colorIndex: this.colorIndex };
+          colorIndex: this.colorIndex, allowSplit: this.allowSplit };
         await repository.saveTask(task);
         const previous = this.snapshot.tasks.find((item: Task): boolean => item.id === task.id);
         if (previous !== undefined && previous.completedAt == null && this.reminders !== null &&
@@ -621,10 +654,45 @@ struct Index {
   }
 
   private makePreview(): void {
-    this.preview = generatePlan(this.snapshot.courses, this.snapshot.tasks, this.snapshot.availability, this.week, Date.now());
+    const previous = this.snapshot.plan;
+    const plan = generatePlan(this.snapshot.courses, this.snapshot.tasks, this.snapshot.availability, this.week,
+      Date.now(), previous);
+    this.preview = plan;
+    this.previewChanges = comparePlanTimes(previous, plan);
     this.previewRevision = this.snapshot.inputRevision;
+    this.previewPlanGeneration = this.snapshot.planGeneration;
     this.previewReady = true;
     this.message('');
+  }
+
+  private canLockPlanItem(item: ScheduledTask): boolean {
+    return item.locked === true || (item.start >= Math.ceil(this.nowMs / MINUTE_MS) &&
+      this.snapshot.tasks.some((task: Task): boolean => task.id === item.taskId && task.completedAt == null));
+  }
+
+  private async togglePlanLock(item: ScheduledTask): Promise<void> {
+    const repository = this.repository;
+    if (repository === null || this.busy || !this.ready) {
+      return;
+    }
+    const lock = item.locked !== true;
+    if (lock && item.start < Math.ceil(Date.now() / MINUTE_MS)) {
+      this.message('该时段已开始，请选择未来时段。', true);
+      return;
+    }
+    this.busy = true;
+    this.message('');
+    try {
+      const saved = await repository.setPlanItemLocked(this.week, item.taskId, item.start, item.end, lock,
+        this.snapshot.inputRevision);
+      const success = lock ? '已锁定该时段。' : '已解锁该时段。';
+      await this.refreshAfterEdit(repository, saved ? success : '计划已变化，请重试。', !saved);
+    } catch (error) {
+      this.message('更新时段锁定失败，请重试。', true);
+      console.error(`Planner plan lock failed: ${(error as Error).message}`);
+    } finally {
+      this.busy = false;
+    }
   }
 
   private async confirmPlan(): Promise<void> {
@@ -636,13 +704,18 @@ struct Index {
       this.message('请先生成一份新的预览。', true);
       return;
     }
+    if (hasExpiredPlanPreview(this.preview, this.snapshot.tasks, Date.now())) {
+      this.makePreview();
+      this.message('时间已变化，已重新排程。请查看新预览后确认。', true);
+      return;
+    }
     this.busy = true;
     try {
-      if (await repository.savePlan(this.preview, this.previewRevision)) {
+      if (await repository.savePlan(this.preview, this.previewRevision, this.previewPlanGeneration)) {
         this.previewReady = false;
         await this.refreshAfterEdit(repository, '学习计划已保存。');
       } else {
-        await this.refreshAfterEdit(repository, '录入数据已更新。');
+        await this.refreshAfterEdit(repository, '计划或录入数据已更新，请重新预览。', true);
       }
     } catch (error) {
       this.message('计划保存失败，请重试。', true);
@@ -1055,6 +1128,14 @@ struct Index {
               onTap: (): void => { this.priority = Priority.High; } })
           }.layoutWeight(1)
         }.width('100%')
+        Row({ space: 8 }) {
+          Column({ space: 4 }) {
+            Text('允许分段排程').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Text('连续空档不足时，可分到多个时段。').fontSize(12).fontColor($r('app.color.muted'))
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.allowSplit }).enabled(!this.busy)
+            .accessibilityText('允许分段排程').onChange((value: boolean): void => { this.allowSplit = value; })
+        }.width('100%').alignItems(VerticalAlign.Center)
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
@@ -1284,18 +1365,31 @@ struct Index {
       }.alignItems(HorizontalAlign.Start).cardSurface()
 
       if (!this.manageWeek) {
-        ChoiceButton({ label: '生成预览', selected: true, locked: this.busy, onTap: (): void => this.makePreview() })
+        ChoiceButton({ label: this.snapshot.plan?.weekStart === this.week ? '重排预览' : '生成预览',
+          selected: true, locked: this.busy, onTap: (): void => this.makePreview() })
       }
       if (this.manageWeek) {
         this.weekRecords()
       } else if (this.previewReady) {
-        this.planResults({ plan: this.preview, heading: '计划预览 · 未保存' })
-        ChoiceButton({ label: this.busy ? '正在保存…' : '确认保存', selected: true, locked: this.busy,
-          onTap: (): void => { this.confirmPlan(); } })
+        this.previewDifferences()
+        this.planResults({ plan: this.preview, heading: '计划预览 · 未保存', canLock: false })
+        Row({ space: 8 }) {
+          Column() {
+            ChoiceButton({ label: '取消预览', locked: this.busy, onTap: (): void => {
+              this.previewReady = false;
+              this.message('');
+            } })
+          }.layoutWeight(1)
+          Column() {
+            ChoiceButton({ label: this.busy ? '正在保存…' : '确认保存', selected: true, locked: this.busy,
+              onTap: (): void => { this.confirmPlan(); } })
+          }.layoutWeight(1)
+        }.width('100%')
       } else if (this.snapshot.plan !== null && this.snapshot.plan.weekStart === this.week) {
-        this.planResults({ plan: this.snapshot.plan, heading: this.snapshot.inputRevision !== this.snapshot.planRevision ? '已保存计划 · 待更新' : '已保存计划' })
+        this.planResults({ plan: this.snapshot.plan, canLock: true,
+          heading: this.snapshot.inputRevision !== this.snapshot.planRevision ? '已保存计划 · 待更新' : '已保存计划' })
         if (this.snapshot.inputRevision !== this.snapshot.planRevision) {
-          Text('录入数据已变更，请重新生成预览。').fontSize(14).fontColor($r('app.color.danger'))
+          Text('录入数据已变更，请重排预览。').fontSize(14).fontColor($r('app.color.danger'))
         }
       } else {
         this.empty('本周还没有计划', '录入待办与可学习时间后，点击「生成预览」。')
@@ -1304,30 +1398,68 @@ struct Index {
   }
 
   @Builder
+  private previewDifferences() {
+    if (this.previewChanges.length > 0 || (this.preview.lockWarnings?.length ?? 0) > 0) {
+      Column({ space: 10 }) {
+        Text('重排变化').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        ForEach(this.preview.lockWarnings ?? [], (item: PlanLockWarning) => {
+          Column({ space: 4 }) {
+            Text(`锁定失效 · ${item.name}`).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.danger'))
+            Text(`${rangeLabel(item.start, item.end)} · ${lockReasonLabel(item.reason)}`)
+              .fontSize(13).fontColor($r('app.color.ink'))
+          }.width('100%').padding(12).alignItems(HorizontalAlign.Start)
+          .backgroundColor($r('app.color.warning_surface')).borderRadius(10)
+        }, (item: PlanLockWarning): string => `${item.taskId}/${item.start}/${item.end}/${item.reason}`)
+        ForEach(this.previewChanges, (change: PlanTimeChange) => {
+          Column({ space: 4 }) {
+            Text(change.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Text(`原计划\n${planRangesLabel(change.before)}`).fontSize(13).fontColor($r('app.color.muted'))
+            Text(`新预览\n${planRangesLabel(change.after)}`).fontSize(13).fontColor($r('app.color.accent'))
+          }.width('100%').padding(12).alignItems(HorizontalAlign.Start)
+          .backgroundColor($r('app.color.field')).borderRadius(10)
+        }, (change: PlanTimeChange): string => `${change.taskId}/${change.name}/${planRangesLabel(change.before)}/` +
+          planRangesLabel(change.after))
+      }.alignItems(HorizontalAlign.Start).cardSurface()
+    }
+  }
+
+  @Builder
   private planResults($$: PlanView) {
     Column({ space: 10 }) {
       Text($$.heading).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      Text(`已安排 ${$$.plan.scheduled.length} 项`).fontSize(15).fontColor($r('app.color.accent'))
+      Text(`已安排 ${$$.plan.scheduled.length} 个时段`).fontSize(15).fontColor($r('app.color.accent'))
       if ($$.plan.scheduled.length === 0) {
         Text('本周没有已安排任务。').fontSize(14).fontColor($r('app.color.muted'))
       }
       ForEach($$.plan.scheduled, (item: ScheduledTask) => {
-        Column({ space: 4 }) {
-          Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-          Text(`${rangeLabel(item.start, item.end)} · ${item.durationMinutes} 分钟`)
-            .fontSize(14).fontColor($r('app.color.muted'))
-        }.width('100%').padding(12).alignItems(HorizontalAlign.Start)
+        Row({ space: 8 }) {
+          Column({ space: 4 }) {
+            Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Text(`${rangeLabel(item.start, item.end)} · ${item.durationMinutes} 分钟`)
+              .fontSize(14).fontColor($r('app.color.muted'))
+            if (item.locked === true) {
+              Text('已锁定').fontSize(13).fontColor($r('app.color.accent'))
+            }
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          if ($$.canLock && this.canLockPlanItem(item)) {
+            Button(item.locked === true ? '解锁' : '锁定', { type: ButtonType.Normal })
+              .constraintSize({ minHeight: 44 }).padding({ left: 10, right: 10 }).fontSize(14)
+              .borderRadius(8).backgroundColor($r('app.color.field')).fontColor($r('app.color.ink'))
+              .accessibilityText((item.locked === true ? '解锁' : '锁定') + item.name + rangeLabel(item.start, item.end))
+              .enabled(!this.busy).onClick((): void => { this.togglePlanLock(item); })
+          }
+        }.width('100%').padding(12).alignItems(VerticalAlign.Center)
         .backgroundColor($r('app.color.scheduled_surface')).borderRadius(10)
-      }, (item: ScheduledTask): string => `${item.taskId}/${item.name}/${item.start}/${item.end}`)
-      Text(`未安排 ${$$.plan.unscheduled.length} 项`).fontSize(15).fontColor($r('app.color.danger'))
+      }, (item: ScheduledTask): string => `${item.taskId}/${item.name}/${item.start}/${item.end}/${item.locked}`)
+      Text(`排程风险 · ${$$.plan.unscheduled.length} 项未排完`).fontSize(15).fontColor($r('app.color.danger'))
       if ($$.plan.unscheduled.length === 0) {
         Text('没有待处理的排程问题。').fontSize(14).fontColor($r('app.color.muted'))
       }
       ForEach($$.plan.unscheduled, (item: UnscheduledTask) => {
         Column({ space: 4 }) {
-          Text(`${item.name} · ${item.durationMinutes} 分钟`)
+          Text(`${item.name} · ${item.durationMinutes} 分钟未安排`)
             .fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-          Text(item.reason === UnscheduledReason.Overdue ? '已过期' : '本周截止前无足够的连续空闲时间')
+          Text(unscheduledReasonLabel(item.reason))
             .fontSize(14).fontColor($r('app.color.danger'))
         }.width('100%').padding(12).alignItems(HorizontalAlign.Start)
         .backgroundColor($r('app.color.warning_surface')).borderRadius(10)

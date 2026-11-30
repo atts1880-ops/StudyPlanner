@@ -1,5 +1,7 @@
-import { UnscheduledReason } from '../model/PlannerModels';
-import type { Availability, Course, PlanResult, ScheduledTask, Task, TimeRange } from '../model/PlannerModels';
+import { PlanLockReason, UnscheduledReason } from '../model/PlannerModels';
+import type {
+  Availability, Course, PlanLockWarning, PlanResult, ScheduledTask, Task, TimeRange
+} from '../model/PlannerModels';
 import { MINUTE_MS, WEEK_MINUTES } from './BeijingTime';
 
 function mergeRanges(ranges: TimeRange[]): TimeRange[] {
@@ -33,10 +35,62 @@ function subtractRange(free: TimeRange[], blocked: TimeRange): TimeRange[] {
   return remaining;
 }
 
+function getLockReason(segment: ScheduledTask, task: Task | undefined, alreadyLocked: number,
+  nowMinute: number, courses: Course[], free: TimeRange[]): PlanLockReason | null {
+  if (task === undefined) {
+    return PlanLockReason.TaskUnavailable;
+  }
+  if (segment.start < nowMinute) {
+    return PlanLockReason.Past;
+  }
+  if (segment.end > task.deadline) {
+    return PlanLockReason.AfterDeadline;
+  }
+  if (courses.some((course: Course): boolean => segment.start < course.end && course.start < segment.end)) {
+    return PlanLockReason.CourseConflict;
+  }
+  if (!free.some((slot: TimeRange): boolean => slot.start <= segment.start && segment.end <= slot.end)) {
+    return PlanLockReason.OutsideAvailability;
+  }
+  const duration = segment.end - segment.start;
+  const remaining = (task.remainingMinutes ?? task.durationMinutes) - alreadyLocked;
+  if (duration <= 0 || duration > remaining || (task.allowSplit !== true && duration !== remaining)) {
+    return PlanLockReason.RemainingChanged;
+  }
+  return null;
+}
+
+function findAllocation(free: TimeRange[], task: Task, remaining: number): TimeRange[] {
+  for (const slot of free) {
+    const finish = slot.start + remaining;
+    if (finish <= Math.min(slot.end, task.deadline)) {
+      return [{ start: slot.start, end: finish }];
+    }
+  }
+  if (task.allowSplit !== true) {
+    return [];
+  }
+
+  const segments: TimeRange[] = [];
+  for (const slot of free) {
+    const finish = Math.min(slot.start + remaining, slot.end, task.deadline);
+    if (finish <= slot.start) {
+      break;
+    }
+    segments.push({ start: slot.start, end: finish });
+    remaining -= finish - slot.start;
+    if (remaining === 0) {
+      return segments;
+    }
+  }
+  return [];
+}
+
 /** weekStart is Monday midnight in Unix minutes. now is Unix milliseconds. */
 export function generatePlan(courses: Course[], tasks: Task[], availability: Availability[],
-  weekStart: number, now: number): PlanResult {
-  const windowStart = Math.max(weekStart, Math.ceil(now / MINUTE_MS));
+  weekStart: number, now: number, previousPlan: PlanResult | null = null): PlanResult {
+  const nowMinute = Math.ceil(now / MINUTE_MS);
+  const windowStart = Math.max(weekStart, nowMinute);
   const windowEnd = weekStart + WEEK_MINUTES;
   const clipped: TimeRange[] = [];
   for (const range of availability) {
@@ -56,8 +110,34 @@ export function generatePlan(courses: Course[], tasks: Task[], availability: Ava
   const ordered = tasks.filter((task: Task): boolean => task.completedAt === undefined || task.completedAt === null);
   ordered.sort((left: Task, right: Task): number =>
     left.deadline - right.deadline || right.priority - left.priority || left.id - right.id);
+
+  const lockedMinutes: Map<number, number> = new Map<number, number>();
+  if (previousPlan !== null && previousPlan.weekStart === weekStart) {
+    const warnings: PlanLockWarning[] = [];
+    const locks = previousPlan.scheduled.filter((segment: ScheduledTask): boolean => segment.locked === true);
+    locks.sort((left: ScheduledTask, right: ScheduledTask): number => left.start - right.start);
+    for (const segment of locks) {
+      const task = ordered.find((candidate: Task): boolean => candidate.id === segment.taskId);
+      const alreadyLocked = lockedMinutes.get(segment.taskId) ?? 0;
+      const reason = getLockReason(segment, task, alreadyLocked, nowMinute, courses, free);
+      if (reason !== null) {
+        warnings.push({ taskId: segment.taskId, name: segment.name, durationMinutes: segment.durationMinutes,
+          start: segment.start, end: segment.end, locked: true, reason: reason });
+      } else if (task !== undefined) {
+        const duration = segment.end - segment.start;
+        result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: duration,
+          start: segment.start, end: segment.end, locked: true });
+        lockedMinutes.set(task.id, alreadyLocked + duration);
+        free = subtractRange(free, segment);
+      }
+    }
+    if (warnings.length > 0) {
+      result.lockWarnings = warnings;
+    }
+  }
+
   for (const task of ordered) {
-    const remaining: number = task.remainingMinutes ?? task.durationMinutes;
+    const remaining = (task.remainingMinutes ?? task.durationMinutes) - (lockedMinutes.get(task.id) ?? 0);
     if (task.deadline * MINUTE_MS <= now) {
       result.unscheduled.push({
         taskId: task.id, name: task.name, durationMinutes: remaining, reason: UnscheduledReason.Overdue
@@ -65,27 +145,19 @@ export function generatePlan(courses: Course[], tasks: Task[], availability: Ava
       continue;
     }
 
-    let allocated = false;
-    for (let index = 0; index < free.length; index++) {
-      const slot = free[index];
-      const finish = slot.start + remaining;
-      if (finish > Math.min(slot.end, task.deadline)) {
-        continue;
-      }
-      result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: remaining,
-        start: slot.start, end: finish });
-      if (finish === slot.end) {
-        free.splice(index, 1);
-      } else {
-        slot.start = finish;
-      }
-      allocated = true;
-      break;
+    if (remaining <= 0) {
+      continue;
     }
 
-    if (!allocated) {
+    const segments = findAllocation(free, task, remaining);
+    if (segments.length === 0) {
       result.unscheduled.push({ taskId: task.id, name: task.name, durationMinutes: remaining,
-        reason: UnscheduledReason.NoContinuousSlot });
+        reason: task.allowSplit === true ? UnscheduledReason.InsufficientTime : UnscheduledReason.NoContinuousSlot });
+    }
+    for (const segment of segments) {
+      result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: segment.end - segment.start,
+        start: segment.start, end: segment.end });
+      free = subtractRange(free, segment);
     }
   }
 

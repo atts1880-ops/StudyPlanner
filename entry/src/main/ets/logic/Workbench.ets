@@ -6,6 +6,7 @@ export interface TodaySummary {
   scheduled: ScheduledTask[];
   upcoming: Task[];
   unscheduled: Task[];
+  unscheduledMinutes: Map<number, number>;
   hasWeekPlan: boolean;
   stale: boolean;
 }
@@ -41,7 +42,7 @@ export function todaySummary(snapshot: PlannerSnapshot, nowMs: number): TodaySum
     scheduled: [],
     upcoming: pending.filter((task: Task): boolean =>
       task.deadline * MINUTE_MS > nowMs && task.deadline * MINUTE_MS <= nowMs + 2 * DAY_MINUTES * MINUTE_MS),
-    unscheduled: [], hasWeekPlan: false, stale: false
+    unscheduled: [], unscheduledMinutes: new Map<number, number>(), hasWeekPlan: false, stale: false
   };
   const plan = snapshot.plan;
   if (plan === null || plan.weekStart !== week) {
@@ -60,8 +61,15 @@ export function todaySummary(snapshot: PlannerSnapshot, nowMs: number): TodaySum
       summary.scheduled.push(item);
     }
   }
-  summary.scheduled.sort((a: ScheduledTask, b: ScheduledTask): number => a.start - b.start || a.taskId - b.taskId);
-  summary.unscheduled = pending.filter((task: Task): boolean => !scheduledIds.has(task.id));
+  summary.scheduled.sort((a: ScheduledTask, b: ScheduledTask): number =>
+    a.start - b.start || a.end - b.end || a.taskId - b.taskId);
+  for (const item of plan.unscheduled) {
+    if (pendingIds.has(item.taskId)) {
+      summary.unscheduledMinutes.set(item.taskId, item.durationMinutes);
+    }
+  }
+  summary.unscheduled = pending.filter((task: Task): boolean =>
+    !scheduledIds.has(task.id) || summary.unscheduledMinutes.has(task.id));
   return summary;
 }
 
