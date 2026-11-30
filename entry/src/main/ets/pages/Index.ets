@@ -412,6 +412,31 @@ struct Index {
     }
   }
 
+  private async copyPreviousWeekAvailability(): Promise<void> {
+    const repository = this.repository;
+    if (repository === null || this.busy || !this.ready) {
+      return;
+    }
+    this.busy = true;
+    this.message('');
+    try {
+      const result = await repository.copyPreviousWeekAvailability(this.week);
+      if (result.added > 0) {
+        const skipped = result.skipped > 0 ? `，跳过 ${result.skipped} 个已有时段` : '';
+        await this.refreshAfterEdit(repository, `已沿用上一周的 ${result.added} 个时段${skipped}。`);
+      } else if (result.skipped > 0) {
+        this.message(`所选周已包含上一周的全部 ${result.skipped} 个时段。`);
+      } else {
+        this.message('上一周没有可沿用的可学习时段。');
+      }
+    } catch (error) {
+      this.message('沿用上一周的时段失败，请重试。', true);
+      console.error(`Planner availability copy failed: ${(error as Error).message}`);
+    } finally {
+      this.busy = false;
+    }
+  }
+
   private async refreshAfterEdit(repository: PlannerRepository, success: string): Promise<void> {
     const hadPreview = this.previewReady;
     this.previewReady = false;
@@ -757,8 +782,16 @@ struct Index {
       if (this.editorOpen) {
         this.editor()
       } else {
-        ChoiceButton({ label: '新增可学习时段', selected: true, locked: this.busy,
-          onTap: (): void => this.newRecord() })
+        Row({ space: 8 }) {
+          Column() {
+            ChoiceButton({ label: '新增可学习时段', selected: true, locked: this.busy,
+              onTap: (): void => this.newRecord() })
+          }.layoutWeight(1)
+          Column() {
+            ChoiceButton({ label: '沿用上一周', locked: this.busy || !this.ready,
+              onTap: (): void => { this.copyPreviousWeekAvailability(); } })
+          }.layoutWeight(1)
+        }.width('100%')
       }
       if (this.weekAvailability().length === 0) {
         this.empty('本周还没有可学习时间', '可以在同一天录入多个时段。')

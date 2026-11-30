@@ -1,8 +1,9 @@
 import type { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
+import { WEEK_MINUTES } from '../logic/BeijingTime';
 import { RecordKind, TaskCategory, UnscheduledReason } from '../model/PlannerModels';
 import type { ActiveFocus, Availability, Course, FocusSegment, PlanResult, PlannerSnapshot, Priority, ScheduledTask, Task,
-  UnscheduledTask } from '../model/PlannerModels';
+  TimeRange, UnscheduledTask } from '../model/PlannerModels';
 
 const SCHEMA: string[] = [
   `CREATE TABLE IF NOT EXISTS courses (
@@ -63,6 +64,11 @@ interface PlanState {
   inputRevision: number;
   planRevision: number;
   weekStart: number | null;
+}
+
+export interface AvailabilityCopyResult {
+  added: number;
+  skipped: number;
 }
 
 export class PlannerRepository {
@@ -238,6 +244,37 @@ export class PlannerRepository {
       values.push(availability.id);
       await this.writeInput('UPDATE availability SET start_minute = ?, end_minute = ? WHERE id = ?', values);
     }
+  }
+
+  async copyPreviousWeekAvailability(weekStart: number): Promise<AvailabilityCopyResult> {
+    return this.transaction<AvailabilityCopyResult>(async (): Promise<AvailabilityCopyResult> => {
+      const previousWeek = weekStart - WEEK_MINUTES;
+      const ranges = await this.readRows<TimeRange>(`SELECT start_minute, end_minute FROM availability
+        WHERE start_minute < ? AND end_minute > ? ORDER BY start_minute, id`,
+        (row: relationalStore.ResultSet): TimeRange => ({ start: row.getLong(0), end: row.getLong(1) }),
+        [weekStart + WEEK_MINUTES, previousWeek]);
+      const existing = new Set<string>(ranges.map((range: TimeRange): string => `${range.start}/${range.end}`));
+      const result: AvailabilityCopyResult = { added: 0, skipped: 0 };
+      for (const range of ranges) {
+        if (range.start >= weekStart) {
+          break;
+        }
+        const start = Math.max(range.start, previousWeek) + WEEK_MINUTES;
+        const end = Math.min(range.end, weekStart) + WEEK_MINUTES;
+        const key = `${start}/${end}`;
+        if (existing.has(key)) {
+          result.skipped++;
+          continue;
+        }
+        await this.store.executeSql('INSERT INTO availability (start_minute, end_minute) VALUES (?, ?)', [start, end]);
+        existing.add(key);
+        result.added++;
+      }
+      if (result.added > 0) {
+        await this.store.executeSql(BUMP_REVISION);
+      }
+      return result;
+    });
   }
 
   async deleteRecord(kind: RecordKind, id: number): Promise<void> {

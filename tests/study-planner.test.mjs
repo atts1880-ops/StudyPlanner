@@ -212,6 +212,63 @@ async function withStore(run) {
   }
 }
 
+test('沿用上一周的可学习时间保留已有记录，重复操作不影响排程版本', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    const previousMonday = '2026-11-02';
+    const previousWednesday = '2026-11-04';
+    const wednesday = '2026-11-11';
+    await repo.saveAvailability({ id: 0, start: minute('19:00', previousMonday), end: minute('21:00', previousMonday) });
+    await repo.saveAvailability({ id: 0, start: minute('19:00', previousWednesday), end: minute('20:00', previousWednesday) });
+    await repo.saveAvailability({ id: 0, start: minute('19:00', wednesday), end: minute('20:00', wednesday) });
+    await repo.saveAvailability({ id: 0, start: minute('20:00', wednesday), end: minute('21:00', wednesday) });
+    await repo.saveCourse({ ...course, id: 0 });
+    await repo.saveTask({ ...tasks[2], id: 0 });
+    const before = await repo.load();
+    const preview = generatePlan(before.courses, before.tasks, before.availability, week, now);
+    equal(await repo.savePlan(preview, before.inputRevision), true);
+
+    deepStrictEqual(await Promise.all([
+      repo.copyPreviousWeekAvailability(week), repo.copyPreviousWeekAvailability(week)
+    ]), [{ added: 1, skipped: 1 }, { added: 0, skipped: 2 }]);
+
+    const reopened = await PlannerRepository.open({});
+    const after = await reopened.load();
+    const copied = after.availability.find((item) => item.start === minute('19:00'));
+    equal(copied?.end, minute('21:00'));
+    deepStrictEqual(after.availability.filter((item) => item.id !== copied.id), before.availability);
+    equal(after.inputRevision, before.inputRevision + 1);
+    equal(after.planRevision, before.inputRevision);
+    deepStrictEqual(after.plan, preview);
+    equal(await reopened.savePlan(preview, before.inputRevision), false);
+
+    const refreshed = generatePlan(after.courses, after.tasks, after.availability, week, now);
+    deepStrictEqual(refreshed.scheduled.map(({ start, end }) => [start, end]), [[minute('20:00'), minute('21:00')]]);
+  });
+});
+
+test('批量沿用可学习时间中途失败会回滚，后续可以重试', async () => {
+  await withStore(async (store) => {
+    const repo = await PlannerRepository.open({});
+    equal((await repo.copyPreviousWeekAvailability(week)).added, 0);
+    equal((await repo.load()).inputRevision, 0);
+    await repo.saveAvailability({ id: 0, start: minute('19:00', '2026-11-02'), end: minute('20:00', '2026-11-02') });
+    await repo.saveAvailability({ id: 0, start: minute('19:00', '2026-11-03'), end: minute('20:00', '2026-11-03') });
+    const before = await repo.load();
+    store.db.exec(`CREATE TRIGGER fail_copy BEFORE INSERT ON availability
+      WHEN NEW.start_minute = ${minute('19:00', '2026-11-10')}
+      BEGIN SELECT RAISE(ABORT, 'copy failed'); END`);
+
+    await rejects(repo.copyPreviousWeekAvailability(week), /copy failed/);
+    const after = await repo.load();
+    deepStrictEqual(after.availability, before.availability);
+    equal(after.inputRevision, before.inputRevision);
+
+    store.db.exec('DROP TRIGGER fail_copy');
+    deepStrictEqual(await repo.copyPreviousWeekAvailability(week), { added: 2, skipped: 0 });
+  });
+});
+
 test('旧库首次升级及再次打开保留任务、课程和已确认安排', async () => {
   await withStore(async (store) => {
     // Seed rows before calling open so the new schema cannot silently replace the old data.
