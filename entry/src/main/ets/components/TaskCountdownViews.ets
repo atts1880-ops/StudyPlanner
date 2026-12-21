@@ -53,8 +53,10 @@ export struct TaskCountdownGrid {
     return days > 0 ? '还有 ' + days + ' 天' : days < 0 ? '已过 ' + Math.abs(days) + ' 天' : '今天到期';
   }
 
-  private countdownKey(task: Task): string {
-    return task.id + '/' + task.name + '/' + task.deadline + '/' + task.completedAt + '/' + task.colorIndex;
+  private countdownKey(task: Task, index: number): string {
+    const day = task.completedAt != null ? 'done' : String(countdownDays(task.deadline, this.nowMs));
+    return index + '/' + this.columns() + '/' + day + '/' + task.id + '/' + task.name + '/' +
+      task.deadline + '/' + task.completedAt + '/' + task.colorIndex;
   }
 
   @Builder
@@ -76,11 +78,12 @@ export struct TaskCountdownGrid {
         Text(this.description(task)).fontSize(12).fontColor($r('app.color.muted'))
         Text(formatDate(task.deadline)).fontSize(12).fontColor($r('app.color.muted'))
       }.width('100%').padding({ left: 14, right: 12, top: 14, bottom: 14 }).alignItems(HorizontalAlign.Start)
-    }.width('100%').padding(0).constraintSize({ minHeight: 174 }).borderRadius(16)
-      .backgroundColor($r('app.color.surface'))
-      .border({ width: { left: 4, top: 1, right: 1, bottom: 1 },
-        color: { left: taskAccent(task.colorIndex), top: $r('app.color.line'),
-          right: $r('app.color.line'), bottom: $r('app.color.line') } }).borderRadius(16)
+    }.width('100%').padding(0).constraintSize({ minHeight: 174 }).borderRadius(20)
+      .backgroundColor($r('app.color.glass_surface')).backdropBlur(18)
+      .border({ width: { left: 4, top: 1.2, right: 1.2, bottom: 1.2 },
+        color: { left: taskAccent(task.colorIndex), top: $r('app.color.glass_border'),
+          right: $r('app.color.glass_border'), bottom: $r('app.color.glass_border') } })
+      .shadow({ radius: 14, color: '#14103B62', offsetX: 0, offsetY: 5 })
       .accessibilityText(task.name + '，' + this.description(task) + '，' + formatDate(task.deadline) + '，点击查看任务')
       .enabled(!this.busy).onClick((): void => this.onOpen(task.id))
   }
@@ -91,7 +94,7 @@ export struct TaskCountdownGrid {
         Column() { this.card(task) }
           .width((this.availableWidth - (this.columns() - 1) * 12) / this.columns())
           .margin({ right: index % this.columns() === this.columns() - 1 ? 0 : 12, bottom: 12 })
-      }, (task: Task): string => this.countdownKey(task))
+      }, (task: Task, index: number): string => this.countdownKey(task, index))
     }.width('100%').onAreaChange((_old: Area, area: Area): void => {
       const width = Number(area.width);
       if (width > 0 && Math.abs(width - this.availableWidth) >= 1) {

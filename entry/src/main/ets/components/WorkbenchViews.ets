@@ -20,10 +20,10 @@ function emptySnapshot(): PlannerSnapshot {
 }
 
 @Styles function frostedSurface() {
-  .width('100%').padding(20).borderRadius(20).backgroundColor($r('app.color.glass_surface'))
+  .width('100%').padding(18).borderRadius(20).backgroundColor($r('app.color.glass_surface'))
   .backdropBlur(20)
-  .border({ width: 1, color: $r('app.color.glass_border') })
-  .shadow({ radius: 20, color: '#14103B62', offsetX: 0, offsetY: 6 })
+  .border({ width: 1.2, color: $r('app.color.glass_border') })
+  .shadow({ radius: 18, color: '#16103B62', offsetX: 0, offsetY: 6 })
 }
 
 function dateTime(minute: number): string {
@@ -234,7 +234,7 @@ export struct TodayView {
         .fontColor($r('app.color.accent')).backgroundColor(Color.Transparent).padding(0)
         .constraintSize({ minHeight: 44 }).width('100%').borderRadius(10)
         .enabled(!this.busy).onClick(this.onCourses)
-    }.alignItems(HorizontalAlign.Start).workbenchSurface()
+    }.alignItems(HorizontalAlign.Start).frostedSurface()
   }
 
   @Builder
@@ -267,8 +267,10 @@ export struct TodayView {
           Text('学习分钟').fontSize(12).fontColor($r('app.color.header_hint'))
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.width('100%')
-    }.width('100%').padding(20).alignItems(HorizontalAlign.Start).borderRadius(16)
+    }.width('100%').padding(20).alignItems(HorizontalAlign.Start).borderRadius(22)
       .linearGradient({ angle: 100, colors: [[$r('app.color.header'), 0], [$r('app.color.hero_end'), 1]] })
+      .border({ width: 1, color: $r('app.color.sidebar_line') })
+      .shadow({ radius: 20, color: '#1F103B62', offsetX: 0, offsetY: 8 })
   }
 
   @Builder
@@ -281,8 +283,10 @@ export struct TodayView {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Text('›').fontSize(22).fontColor($r('app.color.accent'))
       }.width('100%').padding(14)
-    }.width('100%').constraintSize({ minHeight: 78 }).borderRadius(12)
-      .backgroundColor($r('app.color.surface')).border({ width: 1, color: $r('app.color.line') })
+    }.width('100%').constraintSize({ minHeight: 78 }).borderRadius(18)
+      .backgroundColor($r('app.color.glass_surface')).backdropBlur(18)
+      .border({ width: 1.2, color: $r('app.color.glass_border') })
+      .shadow({ radius: 14, color: '#12103B62', offsetX: 0, offsetY: 4 })
       .accessibilityText(title + '，' + hint).enabled(!this.busy).onClick(action)
   }
 
@@ -321,7 +325,7 @@ export struct TodayView {
         ChoiceButton({ label: $$.data.stale ? '更新周计划' : '生成本周计划', locked: this.busy,
           selected: true, onTap: this.onPlan })
       }
-    }.alignItems(HorizontalAlign.Start).workbenchSurface()
+    }.alignItems(HorizontalAlign.Start).frostedSurface()
   }
 
   @Builder
@@ -337,7 +341,7 @@ export struct TodayView {
           Text('未来 48 小时没有到期任务。').fontSize(14).fontColor($r('app.color.muted'))
         }
         ForEach($$.data.upcoming, (item: Task) => { this.taskRow(item) }, taskKey)
-      }.alignItems(HorizontalAlign.Start).workbenchSurface()
+      }.alignItems(HorizontalAlign.Start).frostedSurface()
       Column({ space: 12 }) {
         Text('本周未安排').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
         if ($$.data.unscheduled.length === 0) {
@@ -345,7 +349,7 @@ export struct TodayView {
             .fontSize(14).fontColor($r('app.color.muted'))
         }
         ForEach($$.data.unscheduled, (item: Task) => { this.taskRow(item) }, taskKey)
-      }.alignItems(HorizontalAlign.Start).workbenchSurface()
+      }.alignItems(HorizontalAlign.Start).frostedSurface()
     }.width('100%')
   }
 
@@ -384,8 +388,11 @@ export struct TodayView {
         ChoiceButton({ label: this.snapshot.activeFocus.paused ? '继续当前专注' : '查看正在进行的专注',
           selected: true, locked: this.busy, onTap: this.onOpenFocus })
       }
-      ChoiceButton({ label: '查看本周复盘', locked: this.busy, onTap: this.onReview })
-    }.alignItems(HorizontalAlign.Start).workbenchSurface()
+      Button('查看本周复盘', { type: ButtonType.Normal }).width('100%').height(44).borderRadius(22)
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        .backgroundColor($r('app.color.field')).border({ width: 1, color: $r('app.color.glass_border') })
+        .enabled(!this.busy).onClick(this.onReview)
+    }.alignItems(HorizontalAlign.Start).frostedSurface()
   }
 
   @Builder
@@ -667,8 +674,8 @@ export struct FocusView {
         }
       }.width('100%').padding({ left: 20, right: 20, top: 24, bottom: 20 }).alignItems(HorizontalAlign.Center)
         .borderRadius(24).backgroundColor($r('app.color.glass_surface')).backdropBlur(20)
-        .border({ width: 1, color: $r('app.color.glass_border') })
-        .shadow({ radius: 22, color: '#14103B62', offsetX: 0, offsetY: 8 })
+        .border({ width: 1.2, color: $r('app.color.glass_border') })
+        .shadow({ radius: 22, color: '#16103B62', offsetX: 0, offsetY: 8 })
       if (this.feedbackSessionId === $$.focus.id && $$.focus.paused) {
         this.progressFeedback({ focus: $$.focus, elapsedMs: $$.elapsedMs, pomodoro: $$.pomodoro })
       }
@@ -790,7 +797,7 @@ export struct ReviewView {
         Text(this.openGroup === $$.group ? '收起' : '展开').fontSize(13).fontColor($r('app.color.muted'))
       }.width('100%').padding({ top: 10, bottom: 10, left: 12, right: 12 })
     }.constraintSize({ minHeight: 48 }).width('100%').backgroundColor($r('app.color.field'))
-    .borderRadius(10).enabled(!this.busy).onClick((): void => {
+    .border({ width: 1, color: $r('app.color.glass_border') }).borderRadius(14).enabled(!this.busy).onClick((): void => {
       this.openGroup = this.openGroup === $$.group ? ReviewGroup.None : $$.group;
     })
   }
@@ -839,7 +846,7 @@ export struct ReviewView {
     Row({ space: 8 }) {
       Button('‹', { type: ButtonType.Normal }).width(36).height(36).padding(0).borderRadius(18)
         .fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-        .backgroundColor($r('app.color.glass_surface')).backdropBlur(16)
+        .backgroundColor($r('app.color.field'))
         .border({ width: 1, color: $r('app.color.glass_border') })
         .accessibilityText('上一周复盘').enabled(!this.busy).onClick((): void => this.moveReviewWeek(-1))
       Column({ space: 2 }) {
@@ -856,11 +863,14 @@ export struct ReviewView {
       Button('›', { type: ButtonType.Normal }).width(36).height(36).padding(0).borderRadius(18)
         .fontSize(20).fontWeight(FontWeight.Medium)
         .fontColor(this.weekOffset < 0 ? $r('app.color.accent') : $r('app.color.muted'))
-        .backgroundColor($r('app.color.glass_surface')).backdropBlur(16)
+        .backgroundColor($r('app.color.field'))
         .border({ width: 1, color: $r('app.color.glass_border') })
         .accessibilityText('下一周复盘').enabled(!this.busy && this.weekOffset < 0)
         .onClick((): void => this.moveReviewWeek(1))
-    }.width('100%').padding({ top: 2, bottom: 2 })
+    }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 }).borderRadius(20)
+      .backgroundColor($r('app.color.glass_surface')).backdropBlur(20)
+      .border({ width: 1.2, color: $r('app.color.glass_border') })
+      .shadow({ radius: 14, color: '#12103B62', offsetX: 0, offsetY: 4 })
   }
 
   @Builder
@@ -893,8 +903,9 @@ export struct ReviewView {
               if (this.editingGoal) { this.editingGoal = false; } else { this.openGoalEditor(); }
             })
         }.width('100%')
-      }.width('100%').padding(20).borderRadius(20)
+      }.width('100%').padding(20).borderRadius(22)
         .linearGradient({ angle: 110, colors: [[$r('app.color.header'), 0], [$r('app.color.hero_end'), 1]] })
+        .border({ width: 1, color: $r('app.color.sidebar_line') })
         .shadow({ radius: 20, color: '#1F103B62', offsetX: 0, offsetY: 8 })
 
       if (this.editingGoal) {

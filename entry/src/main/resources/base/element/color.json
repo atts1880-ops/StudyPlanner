@@ -154,11 +154,11 @@
     },
     {
       "name": "glass_surface",
-      "value": "#CCFFFFFF"
+      "value": "#D8FFFFFF"
     },
     {
       "name": "glass_border",
-      "value": "#99FFFFFF"
+      "value": "#C2D3E3"
     },
     {
       "name": "tomato",

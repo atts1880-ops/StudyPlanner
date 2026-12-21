@@ -66,10 +66,12 @@ function rangeLabel(start: number, end: number): string {
 
 @Styles function cardSurface() {
   .width('100%')
-  .padding(16)
-  .backgroundColor($r('app.color.surface'))
-  .borderRadius(14)
-  .border({ width: 1, color: $r('app.color.line') })
+  .padding(18)
+  .backgroundColor($r('app.color.glass_surface'))
+  .backdropBlur(20)
+  .borderRadius(20)
+  .border({ width: 1.2, color: $r('app.color.glass_border') })
+  .shadow({ radius: 18, color: '#16103B62', offsetX: 0, offsetY: 6 })
 }
 
 @Entry
@@ -906,18 +908,24 @@ struct Index {
           Column({ space: 8 }) {
             Text('优先级').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
             Row({ space: 8 }) {
-              Column() {
-                ChoiceButton({ label: '低', selected: this.priority === Priority.Low, locked: this.busy,
-                  onTap: (): void => this.choosePriority(Priority.Low) })
-              }.layoutWeight(1)
-              Column() {
-                ChoiceButton({ label: '中', selected: this.priority === Priority.Normal, locked: this.busy,
-                  onTap: (): void => this.choosePriority(Priority.Normal) })
-              }.layoutWeight(1)
-              Column() {
-                ChoiceButton({ label: '高', selected: this.priority === Priority.High, locked: this.busy,
-                  onTap: (): void => this.choosePriority(Priority.High) })
-              }.layoutWeight(1)
+              Button('低', { type: ButtonType.Normal }).layoutWeight(1).height(42).borderRadius(18)
+                .fontSize(14).fontWeight(this.priority === Priority.Low ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.priority === Priority.Low ? $r('app.color.on_accent') : $r('app.color.ink'))
+                .backgroundColor(this.priority === Priority.Low ? $r('app.color.accent') : $r('app.color.field'))
+                .border({ width: 1, color: this.priority === Priority.Low ? $r('app.color.accent') : $r('app.color.glass_border') })
+                .enabled(!this.busy).onClick((): void => this.choosePriority(Priority.Low))
+              Button('中', { type: ButtonType.Normal }).layoutWeight(1).height(42).borderRadius(18)
+                .fontSize(14).fontWeight(this.priority === Priority.Normal ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.priority === Priority.Normal ? $r('app.color.on_accent') : $r('app.color.ink'))
+                .backgroundColor(this.priority === Priority.Normal ? $r('app.color.accent') : $r('app.color.field'))
+                .border({ width: 1, color: this.priority === Priority.Normal ? $r('app.color.accent') : $r('app.color.glass_border') })
+                .enabled(!this.busy).onClick((): void => this.choosePriority(Priority.Normal))
+              Button('高', { type: ButtonType.Normal }).layoutWeight(1).height(42).borderRadius(18)
+                .fontSize(14).fontWeight(this.priority === Priority.High ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.priority === Priority.High ? $r('app.color.on_accent') : $r('app.color.ink'))
+                .backgroundColor(this.priority === Priority.High ? $r('app.color.accent') : $r('app.color.field'))
+                .border({ width: 1, color: this.priority === Priority.High ? $r('app.color.accent') : $r('app.color.glass_border') })
+                .enabled(!this.busy).onClick((): void => this.choosePriority(Priority.High))
             }.width('100%')
           }.width('100%').alignItems(HorizontalAlign.Start)
           Column({ space: 10 }) {
@@ -936,15 +944,16 @@ struct Index {
       Divider().color($r('app.color.line'))
       Row({ space: 10 }) {
         Blank()
-        Button('取消', { type: ButtonType.Normal }).constraintSize({ minHeight: 48, minWidth: 76 })
-          .fontSize(15).fontColor($r('app.color.ink')).backgroundColor($r('app.color.field')).borderRadius(12)
+        Button('取消', { type: ButtonType.Normal }).constraintSize({ minHeight: 46, minWidth: 80 })
+          .fontSize(15).fontColor($r('app.color.ink')).backgroundColor($r('app.color.field')).borderRadius(23)
+          .border({ width: 1, color: $r('app.color.glass_border') })
           .enabled(!this.busy).onClick((): void => { this.taskSheetOpen = false; })
         Button(this.busy ? '正在保存…' : '保存', { type: ButtonType.Normal })
-          .constraintSize({ minHeight: 48, minWidth: 96 }).fontSize(15).fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent')).borderRadius(12)
+          .constraintSize({ minHeight: 46, minWidth: 104 }).fontSize(15).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent')).borderRadius(23)
           .enabled(!this.busy).onClick((): void => { this.saveRecord(); })
       }.width('100%').padding({ left: 20, right: 20, top: 14, bottom: 18 })
-    }.width('100%').height('100%').backgroundColor($r('app.color.surface'))
+    }.width('100%').height('100%').backgroundColor($r('app.color.glass_surface')).backdropBlur(24)
   }
 
   @Builder
