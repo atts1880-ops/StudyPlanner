@@ -34,7 +34,8 @@ registerHooks({
 });
 
 const { generatePlan } = await import('../entry/src/main/ets/logic/Scheduler.ets');
-const { todaySummary, weeklyReview, focusElapsedMs, pomodoroProgress, suggestedRemaining } =
+const { todaySummary, weeklyReview, weeklyReviewForWeek, weeklyAnalytics, studyStreakDays,
+  focusElapsedMs, pomodoroProgress, suggestedRemaining } =
   await import('../entry/src/main/ets/logic/Workbench.ets');
 const { parseBeijing, formatDate, formatTime, startOfBeijingWeek, MINUTE_MS } =
   await import('../entry/src/main/ets/logic/BeijingTime.ets');
@@ -597,4 +598,70 @@ test('番茄钟进度按轮次倒计时，到点归零并支持开启下一轮',
   equal(nextRound.roundElapsedMs, 5 * MINUTE_MS);
   equal(nextRound.remainingMs, 20 * MINUTE_MS);
   equal(nextRound.completed, false);
+});
+
+test('历史周复盘、每日柱状图统计、任务耗时占比与按时完成率正确隔离跨周数据', () => {
+  const snapshot = blankSnapshot();
+  const prevWeek = week - 7 * 1440;
+  const nowCurrent = minute('18:00', '2026-11-10') * MINUTE_MS;
+  snapshot.tasks = [
+    { id: 1, name: '高数作业', deadline: minute('20:00', '2026-11-04'), durationMinutes: 60, priority: Priority.High,
+      completedAt: minute('19:00', '2026-11-04') * MINUTE_MS },
+    { id: 2, name: '英语复习', deadline: minute('20:00', '2026-11-05'), durationMinutes: 30, priority: Priority.Normal,
+      completedAt: minute('21:00', '2026-11-05') * MINUTE_MS },
+    { id: 3, name: '实验报告', deadline: minute('20:00', '2026-11-06'), durationMinutes: 45, priority: Priority.Normal,
+      completedAt: null },
+    { id: 4, name: '本周任务', deadline: minute('20:00', '2026-11-09'), durationMinutes: 60, priority: Priority.Normal,
+      completedAt: minute('19:30', '2026-11-09') * MINUTE_MS }
+  ];
+  snapshot.focusSegments = [
+    { sessionId: 1, taskId: 1, startMs: minute('23:40', '2026-11-03') * MINUTE_MS,
+      endMs: minute('00:20', '2026-11-04') * MINUTE_MS },
+    { sessionId: 2, taskId: 2, startMs: minute('19:00', '2026-11-04') * MINUTE_MS,
+      endMs: minute('19:20', '2026-11-04') * MINUTE_MS },
+    { sessionId: 3, taskId: 4, startMs: minute('10:00', '2026-11-09') * MINUTE_MS,
+      endMs: minute('11:00', '2026-11-09') * MINUTE_MS }
+  ];
+
+  const prevReview = weeklyReviewForWeek(snapshot, prevWeek, nowCurrent);
+  deepStrictEqual(prevReview.completed.map((t) => t.id), [2, 1]);
+  equal(prevReview.totalMs, 60 * MINUTE_MS);
+
+  const stats = weeklyAnalytics(snapshot, prevReview, prevWeek, nowCurrent);
+  equal(stats.days.length, 7);
+  equal(stats.days[1].totalMs, 20 * MINUTE_MS);
+  equal(stats.days[2].totalMs, 40 * MINUTE_MS);
+  equal(stats.maxDayMs, 40 * MINUTE_MS);
+  equal(stats.onTimeCompleted, 1);
+  equal(stats.dueTotal, 3);
+  equal(Math.round(stats.onTimeRate * 100), 33);
+  deepStrictEqual(stats.taskStats.map((s) => [s.taskId, s.totalMs]), [[1, 40 * MINUTE_MS], [2, 20 * MINUTE_MS]]);
+});
+
+test('连续学习打卡天数按北京时间自然日计算，支持跨零点与当天未打卡保留昨日连续', () => {
+  const seg = (d1, t1, d2, t2) => ({
+    sessionId: 1, taskId: 1, startMs: minute(t1, d1) * MINUTE_MS, endMs: minute(t2, d2) * MINUTE_MS
+  });
+  const segments = [
+    seg('2026-11-08', '23:50', '2026-11-09', '00:10'),
+    seg('2026-11-10', '10:00', '2026-11-10', '10:30')
+  ];
+  equal(studyStreakDays(segments, minute('12:00', '2026-11-10') * MINUTE_MS), 3);
+  equal(studyStreakDays(segments, minute('09:00', '2026-11-11') * MINUTE_MS), 3);
+  equal(studyStreakDays(segments, minute('09:00', '2026-11-12') * MINUTE_MS), 0);
+});
+
+test('每周学习目标支持旧库平滑升级、持久化保存与非法值校验，且不使已保存计划失效', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    const initial = await repo.load();
+    equal(initial.weeklyGoalMinutes, 300);
+    await rejects(repo.saveWeeklyGoal(15), /每周学习目标/);
+    await rejects(repo.saveWeeklyGoal(20000), /每周学习目标/);
+    await repo.saveWeeklyGoal(480);
+    const reopened = await PlannerRepository.open({});
+    const loaded = await reopened.load();
+    equal(loaded.weeklyGoalMinutes, 480);
+    equal(loaded.inputRevision, initial.inputRevision);
+  });
 });

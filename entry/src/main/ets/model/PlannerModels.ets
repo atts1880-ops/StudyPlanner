@@ -89,6 +89,7 @@ export interface PlannerSnapshot {
   inputRevision: number;
   planRevision: number;
   plan: PlanResult | null;
+  weeklyGoalMinutes?: number;
 }
 
 export enum RecordKind {

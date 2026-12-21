@@ -18,6 +18,33 @@ export interface WeeklyReview {
   totalMs: number;
 }
 
+export const DEFAULT_WEEKLY_GOAL_MINUTES: number = 300;
+export const WEEKLY_GOAL_PRESETS: number[] = [180, 300, 480, 600];
+const WEEKDAY_SHORT: string[] = ['一', '二', '三', '四', '五', '六', '日'];
+
+export interface DailyStudyStat {
+  date: number;
+  label: string;
+  totalMs: number;
+  isToday: boolean;
+}
+
+export interface TaskStudyStat {
+  taskId: number;
+  name: string;
+  totalMs: number;
+  ratio: number;
+}
+
+export interface WeeklyAnalytics {
+  days: DailyStudyStat[];
+  maxDayMs: number;
+  taskStats: TaskStudyStat[];
+  onTimeCompleted: number;
+  dueTotal: number;
+  onTimeRate: number;
+}
+
 function byDeadline(left: Task, right: Task): number {
   return left.deadline - right.deadline || right.priority - left.priority || left.id - right.id;
 }
@@ -60,23 +87,29 @@ export function todaySummary(snapshot: PlannerSnapshot, nowMs: number): TodaySum
 }
 
 export function weeklyReview(snapshot: PlannerSnapshot, nowMs: number): WeeklyReview {
-  const week = startOfBeijingWeek(Math.floor(nowMs / MINUTE_MS));
-  const weekStartMs = week * MINUTE_MS;
+  return weeklyReviewForWeek(snapshot, startOfBeijingWeek(Math.floor(nowMs / MINUTE_MS)), nowMs);
+}
+
+export function weeklyReviewForWeek(snapshot: PlannerSnapshot, weekStart: number, nowMs: number): WeeklyReview {
+  const weekStartMs = weekStart * MINUTE_MS;
+  const weekEnd = weekStart + WEEK_MINUTES;
+  const weekEndMs = weekEnd * MINUTE_MS;
+  const cutoffMs = Math.min(nowMs, weekEndMs);
   const review: WeeklyReview = { completed: [], lateCompleted: [], overdue: [], segments: [], totalMs: 0 };
   for (const task of snapshot.tasks.concat(snapshot.archivedTasks)) {
     const done = task.completedAt;
     if (done !== undefined && done !== null && done <= nowMs) {
-      if (done >= weekStartMs) {
+      if (done >= weekStartMs && done < weekEndMs) {
         review.completed.push(task);
       }
-      if (task.deadline >= week && task.deadline < week + WEEK_MINUTES && done > task.deadline * MINUTE_MS) {
+      if (task.deadline >= weekStart && task.deadline < weekEnd && done > task.deadline * MINUTE_MS) {
         review.lateCompleted.push(task);
       }
     }
   }
   for (const task of snapshot.tasks) {
     if ((task.completedAt === undefined || task.completedAt === null) &&
-      task.deadline >= week && task.deadline * MINUTE_MS <= nowMs) {
+      task.deadline >= weekStart && task.deadline < weekEnd && task.deadline * MINUTE_MS <= nowMs) {
       review.overdue.push(task);
     }
   }
@@ -85,7 +118,7 @@ export function weeklyReview(snapshot: PlannerSnapshot, nowMs: number): WeeklyRe
   review.overdue.sort(byDeadline);
   for (const segment of snapshot.focusSegments) {
     const start = Math.max(weekStartMs, segment.startMs);
-    const end = Math.min(nowMs, segment.endMs ?? nowMs);
+    const end = Math.min(cutoffMs, segment.endMs ?? nowMs);
     if (end > start) {
       review.totalMs += end - start;
       review.segments.push({ sessionId: segment.sessionId, taskId: segment.taskId, startMs: start, endMs: end });
@@ -93,6 +126,104 @@ export function weeklyReview(snapshot: PlannerSnapshot, nowMs: number): WeeklyRe
   }
   review.segments.sort((a: FocusSegment, b: FocusSegment): number => b.startMs - a.startMs);
   return review;
+}
+
+export function studyStreakDays(segments: FocusSegment[], nowMs: number): number {
+  const nowMinute = Math.floor(nowMs / MINUTE_MS);
+  const currentWeek = startOfBeijingWeek(nowMinute);
+  const today = currentWeek + Math.floor((nowMinute - currentWeek) / DAY_MINUTES) * DAY_MINUTES;
+  const activeDays = new Set<number>();
+  const dayMs = DAY_MINUTES * MINUTE_MS;
+  for (const segment of segments) {
+    const start = segment.startMs;
+    const end = Math.min(nowMs, segment.endMs ?? nowMs);
+    if (end <= start) {
+      continue;
+    }
+    const firstMinute = Math.floor(start / MINUTE_MS);
+    const firstWeek = startOfBeijingWeek(firstMinute);
+    let day = firstWeek + Math.floor((firstMinute - firstWeek) / DAY_MINUTES) * DAY_MINUTES;
+    while (day * MINUTE_MS < end) {
+      const nextDayMs = (day + DAY_MINUTES) * MINUTE_MS;
+      if (Math.min(end, nextDayMs) > Math.max(start, day * MINUTE_MS)) {
+        activeDays.add(day);
+      }
+      day += DAY_MINUTES;
+      if (day * MINUTE_MS - start > 366 * dayMs) {
+        break;
+      }
+    }
+  }
+  let cursor = activeDays.has(today) ? today : today - DAY_MINUTES;
+  let streak = 0;
+  while (activeDays.has(cursor)) {
+    streak++;
+    cursor -= DAY_MINUTES;
+  }
+  return streak;
+}
+
+export function weeklyAnalytics(snapshot: PlannerSnapshot, review: WeeklyReview,
+  weekStart: number, nowMs: number): WeeklyAnalytics {
+  const nowMinute = Math.floor(nowMs / MINUTE_MS);
+  const currentWeek = startOfBeijingWeek(nowMinute);
+  const today = currentWeek + Math.floor((nowMinute - currentWeek) / DAY_MINUTES) * DAY_MINUTES;
+  const days: DailyStudyStat[] = [];
+  let maxDayMs = 0;
+  for (let index = 0; index < 7; index++) {
+    const date = weekStart + index * DAY_MINUTES;
+    const dayStartMs = date * MINUTE_MS;
+    const dayEndMs = (date + DAY_MINUTES) * MINUTE_MS;
+    let totalMs = 0;
+    for (const segment of review.segments) {
+      const start = Math.max(dayStartMs, segment.startMs);
+      const end = Math.min(dayEndMs, segment.endMs ?? nowMs);
+      if (end > start) {
+        totalMs += end - start;
+      }
+    }
+    maxDayMs = Math.max(maxDayMs, totalMs);
+    days.push({ date: date, label: WEEKDAY_SHORT[index], totalMs: totalMs, isToday: date === today });
+  }
+
+  const byTask = new Map<number, number>();
+  for (const segment of review.segments) {
+    const duration = Math.max(0, (segment.endMs ?? nowMs) - segment.startMs);
+    if (duration > 0) {
+      byTask.set(segment.taskId, (byTask.get(segment.taskId) ?? 0) + duration);
+    }
+  }
+  const allTasks = snapshot.tasks.concat(snapshot.archivedTasks);
+  const taskStats: TaskStudyStat[] = [];
+  byTask.forEach((totalMs: number, taskId: number): void => {
+    const found = allTasks.find((task: Task): boolean => task.id === taskId);
+    taskStats.push({
+      taskId: taskId,
+      name: found?.name ?? '已删除的任务',
+      totalMs: totalMs,
+      ratio: review.totalMs > 0 ? totalMs / review.totalMs : 0
+    });
+  });
+  taskStats.sort((a: TaskStudyStat, b: TaskStudyStat): number => b.totalMs - a.totalMs || a.taskId - b.taskId);
+
+  const weekEnd = weekStart + WEEK_MINUTES;
+  let onTimeCompleted = 0;
+  for (const task of allTasks) {
+    const done = task.completedAt;
+    if (done !== undefined && done !== null && done <= nowMs &&
+      task.deadline >= weekStart && task.deadline < weekEnd && done <= task.deadline * MINUTE_MS) {
+      onTimeCompleted++;
+    }
+  }
+  const dueTotal = onTimeCompleted + review.lateCompleted.length + review.overdue.length;
+  return {
+    days: days,
+    maxDayMs: maxDayMs,
+    taskStats: taskStats,
+    onTimeCompleted: onTimeCompleted,
+    dueTotal: dueTotal,
+    onTimeRate: dueTotal > 0 ? onTimeCompleted / dueTotal : 0
+  };
 }
 
 export function focusElapsedMs(segments: FocusSegment[], sessionId: number, nowMs: number): number {

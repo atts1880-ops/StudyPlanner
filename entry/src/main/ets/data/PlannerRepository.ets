@@ -63,6 +63,7 @@ interface PlanState {
   inputRevision: number;
   planRevision: number;
   weekStart: number | null;
+  weeklyGoalMinutes: number;
 }
 
 export class PlannerRepository {
@@ -99,6 +100,12 @@ export class PlannerRepository {
           await store.executeSql('ALTER TABLE tasks ADD COLUMN ' + definition);
         }
       }
+      const stateColumns = await repository.readRows<string>('PRAGMA table_info(planner_state)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      if (!stateColumns.includes('weekly_goal_minutes')) {
+        await store.executeSql(
+          'ALTER TABLE planner_state ADD COLUMN weekly_goal_minutes INTEGER NOT NULL DEFAULT 300 CHECK (weekly_goal_minutes BETWEEN 30 AND 10080)');
+      }
     });
     return repository;
   }
@@ -134,7 +141,8 @@ export class PlannerRepository {
     return {
       courses: courses, tasks: tasks, archivedTasks: archivedTasks, availability: availability,
       activeFocus: activeFocus, focusSegments: focusSegments,
-      inputRevision: state.inputRevision, planRevision: state.planRevision, plan: plan
+      inputRevision: state.inputRevision, planRevision: state.planRevision, plan: plan,
+      weeklyGoalMinutes: state.weeklyGoalMinutes
     };
   }
 
@@ -252,6 +260,15 @@ export class PlannerRepository {
     } else {
       await this.writeInput('DELETE FROM availability WHERE id = ?', [id]);
     }
+  }
+
+  async saveWeeklyGoal(minutes: number): Promise<void> {
+    if (!Number.isInteger(minutes) || minutes < 30 || minutes > 10080) {
+      throw new Error('每周学习目标必须是 30～10080 的整数分钟。');
+    }
+    await this.transaction(async (): Promise<void> => {
+      await this.store.executeSql('UPDATE planner_state SET weekly_goal_minutes = ? WHERE id = 1', [minutes]);
+    });
   }
 
   async savePlan(plan: PlanResult, expectedRevision: number): Promise<boolean> {
@@ -425,10 +442,11 @@ export class PlannerRepository {
 
   private async readState(): Promise<PlanState> {
     const rows = await this.readRows<PlanState>(
-      'SELECT input_revision, plan_revision, plan_week FROM planner_state WHERE id = 1',
+      'SELECT input_revision, plan_revision, plan_week, weekly_goal_minutes FROM planner_state WHERE id = 1',
       (row: relationalStore.ResultSet): PlanState => ({
         inputRevision: row.getLong(0), planRevision: row.isColumnNull(1) ? -1 : row.getLong(1),
-        weekStart: row.isColumnNull(2) ? null : row.getLong(2)
+        weekStart: row.isColumnNull(2) ? null : row.getLong(2),
+        weeklyGoalMinutes: row.isColumnNull(3) ? 300 : row.getLong(3)
       })
     );
     if (rows.length !== 1) {

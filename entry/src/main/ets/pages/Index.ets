@@ -1158,7 +1158,11 @@ struct Index {
                   r.finishFocus(id, Date.now(), remaining), remaining === 0 ? '专注已记录，任务已完成。' : '专注和剩余耗时已保存。'); } })
             } else {
               ReviewView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
-                onTask: (id: number): void => this.openTask(id) })
+                onTask: (id: number): void => this.openTask(id),
+                onSaveGoal: (minutes: number): void => {
+                  this.updateData((r: PlannerRepository): Promise<void> => r.saveWeeklyGoal(minutes),
+                    '每周学习目标已保存。');
+                } })
             }
           }.width('100%').constraintSize({ maxWidth: 980 }).padding(16)
         }.width('100%').layoutWeight(1).align(Alignment.Top)
