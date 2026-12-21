@@ -151,6 +151,26 @@
     {
       "name": "task_accent_7",
       "value": "#467B5B"
+    },
+    {
+      "name": "glass_surface",
+      "value": "#CCFFFFFF"
+    },
+    {
+      "name": "glass_border",
+      "value": "#99FFFFFF"
+    },
+    {
+      "name": "tomato",
+      "value": "#C85A47"
+    },
+    {
+      "name": "tomato_soft",
+      "value": "#FBF0EE"
+    },
+    {
+      "name": "tomato_leaf",
+      "value": "#467B5B"
     }
   ]
 }
