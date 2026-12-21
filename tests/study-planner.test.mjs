@@ -34,7 +34,7 @@ registerHooks({
 });
 
 const { generatePlan } = await import('../entry/src/main/ets/logic/Scheduler.ets');
-const { todaySummary, weeklyReview, focusElapsedMs, suggestedRemaining } =
+const { todaySummary, weeklyReview, focusElapsedMs, pomodoroProgress, suggestedRemaining } =
   await import('../entry/src/main/ets/logic/Workbench.ets');
 const { parseBeijing, formatDate, formatTime, startOfBeijingWeek, MINUTE_MS } =
   await import('../entry/src/main/ets/logic/BeijingTime.ets');
@@ -575,4 +575,26 @@ test('学期课表录入中途失败全部回滚，重试可完整录入', async
     equal(await repo.importCoursesOnce(SEMESTER_COURSE_SET, rows), 161);
     equal((await repo.load()).courses.length, 161);
   });
+});
+
+test('番茄钟进度按轮次倒计时，到点归零并支持开启下一轮', () => {
+  const start = pomodoroProgress(0, 25);
+  equal(start.remainingMs, 25 * MINUTE_MS);
+  equal(start.ratio, 0);
+  equal(start.completed, false);
+
+  const half = pomodoroProgress(10 * MINUTE_MS, 25);
+  equal(half.remainingMs, 15 * MINUTE_MS);
+  equal(half.ratio, 0.4);
+  equal(half.completed, false);
+
+  const done = pomodoroProgress(27 * MINUTE_MS, 25);
+  equal(done.remainingMs, 0);
+  equal(done.ratio, 1);
+  equal(done.completed, true);
+
+  const nextRound = pomodoroProgress(32 * MINUTE_MS, 25, 27 * MINUTE_MS);
+  equal(nextRound.roundElapsedMs, 5 * MINUTE_MS);
+  equal(nextRound.remainingMs, 20 * MINUTE_MS);
+  equal(nextRound.completed, false);
 });

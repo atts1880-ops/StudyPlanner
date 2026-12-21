@@ -108,3 +108,27 @@ export function focusElapsedMs(segments: FocusSegment[], sessionId: number, nowM
 export function suggestedRemaining(initialMinutes: number, elapsedMs: number): number {
   return Math.max(0, initialMinutes - Math.floor(Math.max(0, elapsedMs) / MINUTE_MS));
 }
+
+export const POMODORO_PRESETS: number[] = [15, 25, 45];
+
+export interface PomodoroProgress {
+  targetMs: number;
+  roundElapsedMs: number;
+  remainingMs: number;
+  ratio: number;
+  completed: boolean;
+}
+
+export function pomodoroProgress(elapsedMs: number, targetMinutes: number, roundBaseMs: number = 0): PomodoroProgress {
+  const targetMs = Math.max(1, targetMinutes) * MINUTE_MS;
+  const roundElapsedMs = Math.max(0, elapsedMs - Math.max(0, roundBaseMs));
+  const remainingMs = Math.max(0, targetMs - roundElapsedMs);
+  const ratio = Math.min(1, roundElapsedMs / targetMs);
+  return {
+    targetMs: targetMs,
+    roundElapsedMs: roundElapsedMs,
+    remainingMs: remainingMs,
+    ratio: ratio,
+    completed: roundElapsedMs >= targetMs
+  };
+}

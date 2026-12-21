@@ -1,7 +1,8 @@
 import type { ActiveFocus, Course, FocusSegment, PlannerSnapshot, Task } from '../model/PlannerModels';
 import { DAY_MINUTES, MINUTE_MS, formatDate, formatTime, startOfBeijingWeek } from '../logic/BeijingTime';
-import { focusElapsedMs, suggestedRemaining, todaySummary, weeklyReview } from '../logic/Workbench';
-import type { TodaySummary, WeeklyReview } from '../logic/Workbench';
+import { POMODORO_PRESETS, focusElapsedMs, pomodoroProgress, suggestedRemaining, todaySummary,
+  weeklyReview } from '../logic/Workbench';
+import type { PomodoroProgress, TodaySummary, WeeklyReview } from '../logic/Workbench';
 import { parseDuration } from '../logic/Validation';
 import { ChoiceButton, PlannerField } from './PlannerControls';
 import { courseColor } from './CourseTimetable';
@@ -36,6 +37,15 @@ function timerLabel(ms: number): string {
     .map((n: number): string => n < 10 ? '0' + n : String(n)).join(':');
 }
 
+function countdownLabel(ms: number): string {
+  const seconds = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rest = seconds % 60;
+  const pad = (n: number): string => n < 10 ? '0' + n : String(n);
+  return hours > 0 ? pad(hours) + ':' + pad(minutes) + ':' + pad(rest) : pad(minutes) + ':' + pad(rest);
+}
+
 function taskKey(t: Task): string {
   return t.id + '/' + t.name + '/' + t.deadline + '/' + t.durationMinutes + '/' + t.remainingMinutes + '/' + t.completedAt;
 }
@@ -60,7 +70,7 @@ function dailyAgenda(summary: TodaySummary): AgendaItem[] {
 
 interface TodayContent { data: TodaySummary; review: WeeklyReview; }
 interface ReviewContent { data: WeeklyReview; }
-interface FocusContent { focus: ActiveFocus; }
+interface FocusContent { focus: ActiveFocus; elapsedMs: number; pomodoro: PomodoroProgress; }
 
 @Component
 export struct TodayView {
@@ -367,6 +377,11 @@ export struct FocusView {
   @State private remainingInput: string = '';
   @State private editedEstimate: boolean = false;
   @State private feedbackError: string = '';
+  @State private pomodoroMode: boolean = true;
+  @State private pomodoroMinutes: number = 25;
+  @State private roundSessionId: number = -1;
+  @State private roundBaseMs: number = 0;
+  @State private roundIndex: number = 1;
 
   private taskName(taskId: number): string {
     const task = this.snapshot.tasks.find((item: Task): boolean => item.id === taskId);
@@ -382,8 +397,33 @@ export struct FocusView {
     return focusElapsedMs(this.snapshot.focusSegments, focus.id, focus.paused ? Number.MAX_SAFE_INTEGER : this.nowMs);
   }
 
+  private currentRoundBase(focus: ActiveFocus): number {
+    return this.roundSessionId === focus.id ? this.roundBaseMs : 0;
+  }
+
+  private currentRound(focus: ActiveFocus): number {
+    return this.roundSessionId === focus.id ? this.roundIndex : 1;
+  }
+
+  private pomodoroState(focus: ActiveFocus): PomodoroProgress {
+    return pomodoroProgress(this.elapsed(focus), this.pomodoroMinutes, this.currentRoundBase(focus));
+  }
+
+  private startNextPomodoro(focus: ActiveFocus): void {
+    this.roundBaseMs = this.elapsed(focus);
+    this.roundIndex = this.currentRound(focus) + 1;
+    this.roundSessionId = focus.id;
+    if (focus.paused) {
+      this.onResume(focus.id);
+    }
+  }
+
   private estimateText(focus: ActiveFocus): string {
     return this.editedEstimate ? this.remainingInput : String(suggestedRemaining(focus.initialRemaining, this.elapsed(focus)));
+  }
+
+  private suggestsDone(focus: ActiveFocus): boolean {
+    return !this.editedEstimate && suggestedRemaining(focus.initialRemaining, this.elapsed(focus)) === 0;
   }
 
   private beginFeedback(focus: ActiveFocus): void {
@@ -406,6 +446,32 @@ export struct FocusView {
   }
 
   @Builder
+  private modeSelector() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Column() {
+          ChoiceButton({ label: '番茄钟', selected: this.pomodoroMode, locked: this.busy,
+            onTap: (): void => { this.pomodoroMode = true; } })
+        }.layoutWeight(1)
+        Column() {
+          ChoiceButton({ label: '自由计时', selected: !this.pomodoroMode, locked: this.busy,
+            onTap: (): void => { this.pomodoroMode = false; } })
+        }.layoutWeight(1)
+      }.width('100%')
+      if (this.pomodoroMode) {
+        Row({ space: 8 }) {
+          ForEach(POMODORO_PRESETS, (minutes: number) => {
+            Column() {
+              ChoiceButton({ label: minutes + ' 分钟', selected: this.pomodoroMinutes === minutes, locked: this.busy,
+                onTap: (): void => { this.pomodoroMinutes = minutes; } })
+            }.layoutWeight(1)
+          }, (minutes: number): string => String(minutes))
+        }.width('100%')
+      }
+    }.alignItems(HorizontalAlign.Start).workbenchSurface()
+  }
+
+  @Builder
   private progressFeedback($$: FocusContent) {
     Column({ space: 12 }) {
       Text('这项任务还需要多久？').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
@@ -413,29 +479,69 @@ export struct FocusView {
         error: this.feedbackError, numeric: true, locked: this.busy, onValueChange: (value: string): void => {
           this.remainingInput = value; this.editedEstimate = true; this.feedbackError = '';
         } })
-      ChoiceButton({ label: '保存剩余耗时并结束', selected: true, locked: this.busy,
+      ChoiceButton({ label: '保存剩余耗时并结束', selected: !this.suggestsDone($$.focus), locked: this.busy,
         onTap: (): void => this.saveRemainder($$.focus) })
-      ChoiceButton({ label: '标记已完成并结束', locked: this.busy,
+      ChoiceButton({ label: '标记已完成并结束', selected: this.suggestsDone($$.focus), locked: this.busy,
         onTap: (): void => this.onFinish($$.focus.id, 0) })
       ChoiceButton({ label: '返回暂停状态', locked: this.busy, onTap: (): void => { this.feedbackSessionId = -1; } })
     }.alignItems(HorizontalAlign.Start).workbenchSurface()
   }
 
+  private activeStatusText(focus: ActiveFocus, pomodoro: PomodoroProgress): string {
+    if (!this.pomodoroMode) {
+      return focus.paused ? '专注已暂停' : '正在专注';
+    }
+    if (pomodoro.completed) {
+      return '本轮番茄已完成';
+    }
+    return focus.paused ? '番茄钟已暂停' : '番茄专注中';
+  }
+
   @Builder
   private active($$: FocusContent) {
     Column({ space: 12 }) {
+      if (!(this.feedbackSessionId === $$.focus.id && $$.focus.paused)) {
+        this.modeSelector()
+      }
       Column({ space: 10 }) {
-        Text($$.focus.paused ? '专注已暂停' : '正在专注').fontSize(14).fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.header_hint'))
+        Text(this.activeStatusText($$.focus, $$.pomodoro)).fontSize(14).fontWeight(FontWeight.Medium)
+          .fontColor(this.pomodoroMode && $$.pomodoro.completed ? $r('app.color.sidebar_accent') : $r('app.color.header_hint'))
         Text(this.taskName($$.focus.taskId)).fontSize(23).fontWeight(FontWeight.Bold).fontColor($r('app.color.header_ink'))
-        Text(timerLabel(this.elapsed($$.focus))).fontSize(44).fontWeight(FontWeight.Bold).fontColor($r('app.color.header_ink'))
-          .accessibilityText('本次实际学习 ' + elapsedLabel(this.elapsed($$.focus)))
+        Text(this.pomodoroMode ? countdownLabel($$.pomodoro.remainingMs) : timerLabel($$.elapsedMs))
+          .fontSize(44).fontWeight(FontWeight.Bold).fontColor($r('app.color.header_ink'))
+          .accessibilityText(this.pomodoroMode ?
+            '番茄钟剩余 ' + countdownLabel($$.pomodoro.remainingMs) + '，本次实际学习 ' + elapsedLabel($$.elapsedMs) :
+            '本次实际学习 ' + elapsedLabel($$.elapsedMs))
+        if (this.pomodoroMode) {
+          Stack({ alignContent: Alignment.Start }) {
+            Row().width('100%').height(6).borderRadius(3).backgroundColor($r('app.color.sidebar_line'))
+            Row().width(Math.round($$.pomodoro.ratio * 100) + '%').height(6).borderRadius(3)
+              .backgroundColor($r('app.color.sidebar_accent'))
+          }.width('100%')
+          Text('第 ' + this.currentRound($$.focus) + ' 轮 · 目标 ' + this.pomodoroMinutes + ' 分钟 · 本次实学 ' +
+            elapsedLabel($$.elapsedMs))
+            .fontSize(14).fontColor($r('app.color.header_hint'))
+        }
         Text('开始时预计还需 ' + $$.focus.initialRemaining + ' 分钟').fontSize(14).fontColor($r('app.color.header_hint'))
-      }.alignItems(HorizontalAlign.Start).width('100%').padding(22).borderRadius(16).backgroundColor($r('app.color.header'))
+      }.alignItems(HorizontalAlign.Start).width('100%').padding(22).borderRadius(16)
+        .linearGradient({ angle: 100, colors: [[$r('app.color.header'), 0], [$r('app.color.hero_end'), 1]] })
       if (this.feedbackSessionId === $$.focus.id && $$.focus.paused) {
-        this.progressFeedback({ focus: $$.focus })
+        this.progressFeedback({ focus: $$.focus, elapsedMs: $$.elapsedMs, pomodoro: $$.pomodoro })
       } else {
-        ChoiceButton({ label: $$.focus.paused ? '继续学习' : '暂停', selected: true, locked: this.busy,
+        if (this.pomodoroMode && $$.pomodoro.completed) {
+          Column({ space: 4 }) {
+            Text('已完成 ' + this.pomodoroMinutes + ' 分钟番茄目标').fontSize(15).fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.accent'))
+            Text('可暂停休息片刻、开启下一轮番茄，或直接结束并记录本次学习进度。')
+              .fontSize(13).fontColor($r('app.color.muted'))
+          }.width('100%').padding(14).alignItems(HorizontalAlign.Start).borderRadius(12)
+            .backgroundColor($r('app.color.scheduled_surface'))
+          ChoiceButton({ label: '再来一轮番茄（' + this.pomodoroMinutes + ' 分钟）', selected: true, locked: this.busy,
+            onTap: (): void => this.startNextPomodoro($$.focus) })
+        }
+        ChoiceButton({
+          label: $$.focus.paused ? '继续学习' : (this.pomodoroMode && $$.pomodoro.completed ? '暂停休息' : '暂停'),
+          selected: !(this.pomodoroMode && $$.pomodoro.completed), locked: this.busy,
           onTap: (): void => {
             if ($$.focus.paused) { this.onResume($$.focus.id); } else { this.onPause($$.focus.id); }
           } })
@@ -447,8 +553,13 @@ export struct FocusView {
   build() {
     Column({ space: 12 }) {
       if (this.snapshot.activeFocus !== null) {
-        this.active({ focus: this.snapshot.activeFocus })
+        this.active({
+          focus: this.snapshot.activeFocus,
+          elapsedMs: this.elapsed(this.snapshot.activeFocus),
+          pomodoro: this.pomodoroState(this.snapshot.activeFocus)
+        })
       } else {
+        this.modeSelector()
         Column({ space: 12 }) {
           Text('选择任务开始学习').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
           if (this.pending().length === 0) {
