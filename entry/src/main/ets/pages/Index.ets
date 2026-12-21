@@ -51,6 +51,13 @@ function kindLabel(kind: RecordKind): string {
   return kind === RecordKind.Task ? '任务' : '可学习时段';
 }
 
+function priorityLabel(priority: Priority): string {
+  if (priority === Priority.High) {
+    return '高';
+  }
+  return priority === Priority.Low ? '低' : '中';
+}
+
 function rangeLabel(start: number, end: number): string {
   const startDate = formatDate(start);
   const endDate = formatDate(end);
@@ -659,7 +666,10 @@ struct Index {
   private taskCard(item: Task, archived: boolean) {
     Column({ space: 7 }) {
       Text(item.name).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      Text(`${formatDate(item.deadline)} 截止`)
+      Text(`${formatDate(item.deadline)} ${formatTime(item.deadline)} 截止 · 优先级 ${priorityLabel(item.priority)}`)
+        .fontSize(14).fontColor($r('app.color.muted'))
+      Text(item.completedAt != null ? `预计 ${item.durationMinutes} 分钟` :
+        `预计 ${item.durationMinutes} 分钟 · 剩余 ${item.remainingMinutes ?? item.durationMinutes} 分钟`)
         .fontSize(14).fontColor($r('app.color.muted'))
       if (item.completedAt != null) {
         Text(`完成于 ${formatDate(Math.floor(Number(item.completedAt) / 60000))} ${formatTime(Math.floor(Number(item.completedAt) / 60000))}`)
@@ -832,6 +842,21 @@ struct Index {
     });
   }
 
+  private choosePriority(level: Priority): void {
+    this.getUIContext().getFocusController().clearFocus();
+    this.priority = level;
+  }
+
+  private updateTaskDuration(value: string): void {
+    const previous = this.duration;
+    this.duration = value;
+    this.durationError = '';
+    if (this.editId > 0 && !this.editingCompleted && this.remaining === previous) {
+      this.remaining = value;
+      this.remainingError = '';
+    }
+  }
+
   @Builder
   private taskSheet() {
     Column() {
@@ -853,7 +878,7 @@ struct Index {
           PlannerField({ label: '名称', value: this.name, hint: '如 期末考试 / 高数作业', error: this.nameError,
             locked: this.busy, onValueChange: (value: string): void => { this.name = value; this.nameError = ''; } })
           Column({ space: 8 }) {
-            Text('日期').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Text('截止日期').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
             Button({ type: ButtonType.Normal }) {
               Row({ space: 12 }) {
                 Text(this.date).fontSize(16).fontColor($r('app.color.ink')).layoutWeight(1).textAlign(TextAlign.Start)
@@ -862,11 +887,38 @@ struct Index {
               }.width('100%').padding({ left: 14, right: 14 })
             }.width('100%').height(52).padding(0).borderRadius(12).backgroundColor($r('app.color.field'))
               .border({ width: 1, color: this.dateError === '' ? $r('app.color.line') : $r('app.color.danger') }).borderRadius(12)
-              .accessibilityText('选择任务日期，' + this.date).enabled(!this.busy)
+              .accessibilityText('选择任务截止日期，' + this.date).enabled(!this.busy)
               .onClick((): void => this.chooseTaskDate())
             if (this.dateError !== '') {
               Text(this.dateError).fontSize(13).fontColor($r('app.color.danger'))
             }
+          }.width('100%').alignItems(HorizontalAlign.Start)
+          PlannerField({ label: '截止时间', value: this.endTime, hint: 'HH:mm，默认 23:59', error: this.endError,
+            locked: this.busy, onValueChange: (value: string): void => { this.endTime = value; this.endError = ''; } })
+          PlannerField({ label: '预计耗时（分钟）', value: this.duration, hint: '1～1440，默认 60',
+            error: this.durationError, numeric: true, locked: this.busy,
+            onValueChange: (value: string): void => this.updateTaskDuration(value) })
+          if (this.editId > 0 && !this.editingCompleted) {
+            PlannerField({ label: '剩余耗时（分钟）', value: this.remaining, hint: '1～1440',
+              error: this.remainingError, numeric: true, locked: this.busy,
+              onValueChange: (value: string): void => { this.remaining = value; this.remainingError = ''; } })
+          }
+          Column({ space: 8 }) {
+            Text('优先级').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Row({ space: 8 }) {
+              Column() {
+                ChoiceButton({ label: '低', selected: this.priority === Priority.Low, locked: this.busy,
+                  onTap: (): void => this.choosePriority(Priority.Low) })
+              }.layoutWeight(1)
+              Column() {
+                ChoiceButton({ label: '中', selected: this.priority === Priority.Normal, locked: this.busy,
+                  onTap: (): void => this.choosePriority(Priority.Normal) })
+              }.layoutWeight(1)
+              Column() {
+                ChoiceButton({ label: '高', selected: this.priority === Priority.High, locked: this.busy,
+                  onTap: (): void => this.choosePriority(Priority.High) })
+              }.layoutWeight(1)
+            }.width('100%')
           }.width('100%').alignItems(HorizontalAlign.Start)
           Column({ space: 10 }) {
             Text('颜色').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
@@ -1112,7 +1164,7 @@ struct Index {
         }.width('100%').layoutWeight(1).align(Alignment.Top)
       }.height('100%').width('100%').backgroundColor($r('app.color.canvas'))
         .bindSheet($$this.taskSheetOpen, this.taskSheet(), {
-          height: 520, showClose: false, dragBar: false,
+          height: SheetSize.LARGE, showClose: false, dragBar: false,
           onWillDismiss: (action: DismissSheetAction): void => { if (!this.busy) { action.dismiss(); } }
         })
         .enabled(!this.drawerOpen).accessibilityLevel(this.drawerOpen ? 'no-hide-descendants' : 'auto')
