@@ -1,12 +1,11 @@
-import type { ActiveFocus, Course, FocusSegment, PlannerSnapshot, ScheduledTask, Task } from '../model/PlannerModels';
+import type { ActiveFocus, Course, FocusSegment, FocusTimerSettings, PlannerSnapshot, ScheduledTask, Task } from '../model/PlannerModels';
 import { DAY_MINUTES, MINUTE_MS, WEEK_MINUTES, formatDate, formatTime, startOfBeijingWeek } from '../logic/BeijingTime';
-import { DEFAULT_WEEKLY_GOAL_MINUTES, POMODORO_PRESETS, WEEKLY_GOAL_PRESETS, focusElapsedMs, pomodoroProgress,
-  studyStreakDays, suggestedRemaining, todaySummary, weeklyAnalytics, weeklyReview,
+import { DEFAULT_POMODORO_MINUTES, DEFAULT_WEEKLY_GOAL_MINUTES, POMODORO_PRESETS, WEEKLY_GOAL_PRESETS, focusElapsedMs, pomodoroProgress,
+  studyStreakDays, todaySummary, weeklyAnalytics, weeklyReview,
   weeklyReviewForWeek } from '../logic/Workbench';
 import type { DailyStudyStat, PomodoroProgress, TaskStudyStat, TodaySummary, WeeklyAnalytics,
   WeeklyReview } from '../logic/Workbench';
-import { parseDuration } from '../logic/Validation';
-import { ChoiceButton, PlannerField } from './PlannerControls';
+import { ActionButton, ChoiceButton, PlannerField, SegmentedTabs, Ui, WeekSwitcher } from './PlannerControls';
 import { courseColor } from './CourseTimetable';
 
 function emptySnapshot(): PlannerSnapshot {
@@ -15,10 +14,16 @@ function emptySnapshot(): PlannerSnapshot {
 }
 
 @Styles function frostedSurface() {
-  .width('100%').padding(18).borderRadius(20).backgroundColor($r('app.color.glass_surface'))
-  .backdropBlur(20)
-  .border({ width: 1.2, color: $r('app.color.glass_border') })
-  .shadow({ radius: 18, color: '#16103B62', offsetX: 0, offsetY: 6 })
+  .width('100%').padding(Ui.pad).borderRadius(Ui.cardRadius).backgroundColor($r('app.color.glass_surface'))
+  .backdropBlur(14)
+  .border({ width: 1, color: $r('app.color.glass_border') })
+  .shadow({ radius: 10, color: $r('app.color.shadow'), offsetX: 0, offsetY: 3 })
+}
+
+@Styles function heroSurface() {
+  .width('100%').padding(Ui.pad).borderRadius(Ui.cardRadius)
+  .linearGradient({ angle: 110, colors: [[$r('app.color.header'), 0], [$r('app.color.hero_end'), 1]] })
+  .shadow({ radius: 12, color: $r('app.color.shadow'), offsetX: 0, offsetY: 4 })
 }
 
 function dateTime(minute: number): string {
@@ -26,6 +31,9 @@ function dateTime(minute: number): string {
 }
 
 function elapsedLabel(ms: number): string {
+  if (ms > 0 && ms < 1000) {
+    return '不到 1 秒';
+  }
   const seconds = Math.max(0, Math.floor(ms / 1000));
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor(seconds / 60) % 60;
@@ -64,7 +72,7 @@ function dayMinutesLabel(ms: number): string {
     return '';
   }
   const minutes = Math.floor(ms / MINUTE_MS);
-  return minutes > 0 ? minutes + 'm' : '<1m';
+  return minutes > 0 ? String(minutes) : '<1';
 }
 
 function barHeight(ms: number, maxMs: number): number {
@@ -82,8 +90,10 @@ function taskKey(t: Task): string {
   return t.id + '/' + t.name + '/' + t.deadline + '/' + t.durationMinutes + '/' + t.remainingMinutes + '/' + t.completedAt;
 }
 
+interface TaskPreview { task: Task; dueSoon: boolean; unplanned: boolean; unplannedMinutes: number; }
 interface TodayContent { data: TodaySummary; review: WeeklyReview; streak: number; }
 interface ReviewContent { weekStart: number; data: WeeklyReview; analytics: WeeklyAnalytics; streak: number; }
+interface DialContent { progress: number; complete: boolean; time: string; status: string; detail: string; }
 interface FocusContent { focus: ActiveFocus; elapsedMs: number; pomodoro: PomodoroProgress; }
 
 @Component
@@ -91,7 +101,7 @@ export struct TodayView {
   @Prop snapshot: PlannerSnapshot = emptySnapshot();
   @Prop nowMs: number = 0;
   @Prop busy: boolean = false;
-  onStart: (taskId: number) => void = (): void => {};
+  onSelectFocus: (taskId: number) => void = (): void => {};
   onPlan: () => void = (): void => {};
   onNewTask: () => void = (): void => {};
   onOpenFocus: () => void = (): void => {};
@@ -103,46 +113,55 @@ export struct TodayView {
 
   @Builder
   private agendaRow(item: ScheduledTask) {
-    Row({ space: 12 }) {
+    Row({ space: Ui.gap }) {
+      Column({ space: 3 }) {
+        Text(formatTime(item.start)).fontSize(Ui.body).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
+        Text(formatTime(item.end)).fontSize(Ui.caption).fontColor($r('app.color.muted'))
+      }.alignItems(HorizontalAlign.Start)
       Column({ space: 4 }) {
-        Text(formatTime(item.start)).fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
-        Text(formatTime(item.end)).fontSize(13).fontColor($r('app.color.muted'))
-      }.width(54).alignItems(HorizontalAlign.Start)
-      Column({ space: 4 }) {
-        Text(item.name).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        Text('学习安排 · ' + (item.end - item.start) + ' 分钟' + (item.locked ? ' · 已锁定' : ''))
-          .fontSize(14).fontColor($r('app.color.muted'))
+        Text(item.name).fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Text((item.end - item.start) + ' 分钟' + (item.locked ? ' · 已锁定' : ''))
+          .fontSize(Ui.caption).fontColor($r('app.color.muted'))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      Button(this.snapshot.activeFocus?.taskId === item.taskId ? '查看专注' : '专注', { type: ButtonType.Normal })
-        .fontSize(14).fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent'))
-        .borderRadius(10).constraintSize({ minHeight: 48 }).accessibilityText('专注：' + item.name)
+      Button(this.snapshot.activeFocus?.taskId === item.taskId ? '查看' : '专注', { type: ButtonType.Normal })
+        .fontSize(14).fontColor($r('app.color.accent')).backgroundColor($r('app.color.accent_soft'))
+        .borderRadius(Ui.controlRadius).constraintSize({ minHeight: Ui.touch }).accessibilityText('专注：' + item.name)
         .enabled(!this.busy && (this.snapshot.activeFocus === null || this.snapshot.activeFocus.taskId === item.taskId))
-        .onClick((): void => this.onStart(item.taskId))
-    }.width('100%').padding({ top: 8, bottom: 8 })
+        .onClick((): void => this.onSelectFocus(item.taskId))
+    }.width('100%').padding({ top: 6, bottom: 6 })
+  }
+
+  // One row per task even when a deadline and a gap in the plan coincide.
+  private recentTasks(data: TodaySummary): TaskPreview[] {
+    const urgent = new Set<number>(data.upcoming.map((item: Task): number => item.id));
+    const unplanned = new Set<number>(data.unscheduled.map((item: Task): number => item.id));
+    const other = data.unscheduled.filter((item: Task): boolean => !urgent.has(item.id));
+    const result: TaskPreview[] = [];
+    for (const item of data.upcoming.concat(other)) {
+      result.push({ task: item, dueSoon: urgent.has(item.id), unplanned: unplanned.has(item.id),
+        unplannedMinutes: data.unscheduledMinutes.get(item.id) ?? 0 });
+    }
+    return result;
   }
 
   @Builder
-  private taskRow(item: Task, unscheduledMinutes: number) {
+  private taskRow(item: TaskPreview) {
     Button({ type: ButtonType.Normal }) {
-      Column({ space: 4 }) {
-        Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        Text(formatDate(item.deadline) + ' 截止')
-          .fontSize(14).fontColor($r('app.color.muted'))
-        if (unscheduledMinutes > 0) {
-          Text(unscheduledMinutes + ' 分钟未安排').fontSize(14).fontColor($r('app.color.muted'))
-        }
-      }.width('100%').alignItems(HorizontalAlign.Start)
-    }.width('100%').padding(10).constraintSize({ minHeight: 48 })
-    .borderRadius(10).backgroundColor($r('app.color.field')).enabled(!this.busy)
-    .onClick((): void => this.onTask(item.id))
-  }
-
-  private greeting(): string {
-    const hour = Number(formatTime(Math.floor(this.nowMs / MINUTE_MS)).substring(0, 2));
-    if (hour < 12) {
-      return '早上好，开始今天的学习';
-    }
-    return hour < 18 ? '下午好，按自己的节奏学习' : '晚上好，留一点时间给进步';
+      Row({ space: 8 }) {
+        Column({ space: 4 }) {
+          Text(item.task.name).fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+          Text(formatDate(item.task.deadline) + ' 截止' + (item.dueSoon ? ' · 48 小时内' : ''))
+            .fontSize(Ui.caption).fontColor(item.dueSoon ? $r('app.color.warning') : $r('app.color.muted'))
+          if (item.unplanned) {
+            Text(item.unplannedMinutes > 0 ? '本周有 ' + item.unplannedMinutes + ' 分钟未安排' : '本周未安排')
+              .fontSize(Ui.caption).fontColor($r('app.color.muted'))
+          }
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        Image($r('app.media.ui_next')).width(16).height(16).fillColor($r('app.color.muted')).accessibilityLevel('no')
+      }.width('100%').padding({ top: 7, bottom: 7 })
+    }.width('100%').padding(0).constraintSize({ minHeight: 48 })
+    .borderRadius(Ui.controlRadius).backgroundColor(Color.Transparent).enabled(!this.busy)
+    .onClick((): void => this.onTask(item.task.id))
   }
 
   private weekday(): string {
@@ -164,244 +183,165 @@ export struct TodayView {
   @Builder
   private courseRow(course: Course) {
     Button({ type: ButtonType.Normal }) {
-      Row({ space: 12 }) {
-        Row().width(4).height(56).borderRadius(2).backgroundColor(courseColor(course.colorIndex))
-        Column({ space: 5 }) {
-          Text(formatTime(course.start) + '—' + formatTime(course.end))
-            .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-          Text(course.name).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      Row({ space: Ui.gap }) {
+        Row().width(5).height(48).borderRadius(3).backgroundColor(courseColor(course.colorIndex))
+        Column({ space: 4 }) {
+          Text(formatTime(course.start) + ' – ' + formatTime(course.end))
+            .fontSize(Ui.caption).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+          Text(course.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           if ((course.teacher ?? '') !== '' || course.location !== '') {
             Text([course.teacher ?? '', course.location].filter((s: string): boolean => s !== '').join(' · '))
-              .fontSize(13).fontColor($r('app.color.muted'))
+              .fontSize(Ui.caption).fontColor($r('app.color.muted'))
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Text(this.courseStatus(course)).fontSize(12)
-          .fontColor(this.courseStatus(course) === '进行中' ? $r('app.color.accent') : $r('app.color.muted'))
-          .padding({ left: 8, right: 8, top: 5, bottom: 5 }).borderRadius(8)
-          .backgroundColor($r('app.color.surface'))
-      }.width('100%').padding(12).alignItems(VerticalAlign.Top)
-    }.width('100%').padding(0).borderRadius(12).backgroundColor($r('app.color.field'))
+        Text(this.courseStatus(course)).fontSize(12).fontWeight(FontWeight.Medium)
+          .fontColor(this.courseStatus(course) === '进行中' ? $r('app.color.success') : $r('app.color.muted'))
+          .padding({ left: 8, right: 8, top: 5, bottom: 5 }).borderRadius(9)
+          .backgroundColor(this.courseStatus(course) === '进行中' ? $r('app.color.scheduled_surface') :
+            $r('app.color.field'))
+      }.width('100%').padding({ top: 7, bottom: 7 })
+    }.width('100%').padding(0).borderRadius(Ui.controlRadius).backgroundColor(Color.Transparent)
       .accessibilityText(course.name + '，' + formatTime(course.start) + '至' + formatTime(course.end) +
-        '，' + this.courseStatus(course) + '，点击查看课程')
+        '，' + (course.teacher ?? '') + ' ' + course.location + '，' + this.courseStatus(course) + '，查看课程')
       .enabled(!this.busy).onClick((): void => this.onCourse(course))
   }
 
   @Builder
+  private sectionHeader(icon: Resource, title: string, link: string, action: () => void) {
+    Row({ space: 8 }) {
+      Image(icon).width(19).height(19).fillColor($r('app.color.accent')).accessibilityLevel('no')
+      Text(title).fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 2 }) {
+          Text(link).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+          Image($r('app.media.ui_next')).width(15).height(15).fillColor($r('app.color.accent')).accessibilityLevel('no')
+        }
+      }.padding({ left: 4, right: 2 }).constraintSize({ minHeight: Ui.touch }).borderRadius(Ui.controlRadius)
+        .fontColor($r('app.color.accent')).backgroundColor(Color.Transparent).enabled(!this.busy).onClick(action)
+    }.width('100%')
+  }
+
+  @Builder
   private todayCourses($$: TodayContent) {
-    Column({ space: 12 }) {
-      Row({ space: 8 }) {
-        Text('今日课程').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Blank()
-        Text(this.weekday()).fontSize(12).fontColor($r('app.color.accent'))
-          .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-          .backgroundColor($r('app.color.field')).borderRadius(12)
-      }.width('100%')
+    Column({ space: 4 }) {
+      this.sectionHeader($r('app.media.ui_course'), '今日课程', '周课表', this.onCourses)
       if ($$.data.courses.length === 0) {
-        Column({ space: 10 }) {
-          Text('今日无课，好好休息').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-          Text('留一点时间复习，也留一点时间给自己。').fontSize(13).fontColor($r('app.color.muted'))
-            .textAlign(TextAlign.Center)
-        }.width('100%').constraintSize({ minHeight: this.wide ? 240 : 150 }).justifyContent(FlexAlign.Center)
-      } else {
-        Text('共 ' + $$.data.courses.length + ' 次课程 · 按上课时间排列')
-          .fontSize(13).fontColor($r('app.color.muted'))
-        ForEach($$.data.courses, (course: Course) => { this.courseRow(course) },
-          (course: Course): string => course.id + '/' + course.name + '/' + course.start + '/' + course.end +
-            '/' + course.teacher + '/' + course.location + '/' + course.colorIndex)
+        Text('今天没有课程').fontSize(14).fontColor($r('app.color.muted')).padding({ bottom: 5 })
       }
-      Button('查看周课表  ›', { type: ButtonType.Normal }).fontSize(14)
-        .fontColor($r('app.color.accent')).backgroundColor(Color.Transparent).padding(0)
-        .constraintSize({ minHeight: 44 }).width('100%').borderRadius(10)
-        .enabled(!this.busy).onClick(this.onCourses)
-    }.alignItems(HorizontalAlign.Start).frostedSurface()
+      ForEach($$.data.courses, (course: Course) => { this.courseRow(course) },
+        (course: Course): string => course.id + '/' + course.name + '/' + course.start + '/' + course.end +
+          '/' + course.teacher + '/' + course.location + '/' + course.colorIndex)
+    }.alignItems(HorizontalAlign.Start).frostedSurface().padding({ left: Ui.pad, right: Ui.pad, top: 8, bottom: 12 })
   }
 
   @Builder
   private overview($$: TodayContent) {
-    Column({ space: 10 }) {
-      Text(this.greeting()).fontSize(15).fontColor($r('app.color.header_ink'))
+    Column({ space: 8 }) {
       Row({ space: 10 }) {
-        Text(formatTime(Math.floor(this.nowMs / MINUTE_MS))).fontSize(52).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.header_ink')).maxLines(1)
-        Text(this.seconds()).fontSize(22).fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.header_hint')).margin({ bottom: 7 })
-      }.width('100%').alignItems(VerticalAlign.Bottom).accessibilityGroup(true)
-        .accessibilityText('当前时间 ' + formatTime(Math.floor(this.nowMs / MINUTE_MS)))
-      Text(formatDate(Math.floor(this.nowMs / MINUTE_MS)) + '  ' + this.weekday())
-        .fontSize(13).fontColor($r('app.color.header_hint'))
-      Row({ space: 12 }) {
-        Column({ space: 4 }) {
-          Text(String($$.data.courses.length + $$.data.scheduled.length)).fontSize(23).fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.header_ink'))
-          Text('今日安排').fontSize(12).fontColor($r('app.color.header_hint'))
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Column({ space: 4 }) {
-          Text(String($$.review.completed.length)).fontSize(23).fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.header_ink'))
-          Text('本周完成').fontSize(12).fontColor($r('app.color.header_hint'))
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Column({ space: 4 }) {
-          Text(String(Math.floor($$.review.totalMs / MINUTE_MS))).fontSize(23).fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.header_ink'))
-          Text('学习分钟').fontSize(12).fontColor($r('app.color.header_hint'))
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      }.width('100%')
-    }.width('100%').padding(20).alignItems(HorizontalAlign.Start).borderRadius(22)
-      .linearGradient({ angle: 100, colors: [[$r('app.color.header'), 0], [$r('app.color.hero_end'), 1]] })
-      .border({ width: 1, color: $r('app.color.sidebar_line') })
-      .shadow({ radius: 20, color: '#1F103B62', offsetX: 0, offsetY: 8 })
-  }
-
-  @Builder
-  private quickAction(title: string, hint: string, action: () => void) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: 8 }) {
-        Column({ space: 5 }) {
-          Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-          Text(hint).fontSize(12).fontColor($r('app.color.muted'))
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Text('›').fontSize(22).fontColor($r('app.color.accent'))
-      }.width('100%').padding(14)
-    }.width('100%').constraintSize({ minHeight: 78 }).borderRadius(18)
-      .backgroundColor($r('app.color.glass_surface')).backdropBlur(18)
-      .border({ width: 1.2, color: $r('app.color.glass_border') })
-      .shadow({ radius: 14, color: '#12103B62', offsetX: 0, offsetY: 4 })
-      .accessibilityText(title + '，' + hint).enabled(!this.busy).onClick(action)
-  }
-
-  @Builder
-  private quickActions() {
-    Column({ space: 10 }) {
-      Row({ space: 10 }) {
-        Column() { this.quickAction('新增任务', '记录作业与复习', this.onNewTask) }.layoutWeight(1)
-        Column() { this.quickAction('安排本周', '课程与学习时间', this.onPlan) }.layoutWeight(1)
+        Text(formatDate(Math.floor(this.nowMs / MINUTE_MS)) + '  ' + this.weekday())
+          .fontSize(14).fontColor($r('app.color.header_hint')).layoutWeight(1)
+        Text('今日 ' + ($$.data.courses.length + $$.data.scheduled.length) + ' 项安排')
+          .fontSize(Ui.caption).fontColor($r('app.color.header_hint'))
       }.width('100%')
       Row({ space: 10 }) {
-        Column() { this.quickAction('开始专注', '记录实际学习时长', this.onOpenFocus) }.layoutWeight(1)
-        Column() { this.quickAction('查看复盘', '完成与延期情况', this.onReview) }.layoutWeight(1)
+        Row({ space: 5 }) {
+          Text(formatTime(Math.floor(this.nowMs / MINUTE_MS))).maxFontSize(this.wide ? 62 : 52)
+            .minFontSize(24).fontWeight(FontWeight.Bold).fontColor($r('app.color.header_ink')).maxLines(1)
+            .flexShrink(1).fontFeature('"tnum" 1')
+          Text(this.seconds()).fontFeature('"tnum" 1').fontSize(19).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.header_hint')).margin({ bottom: 6 })
+        }.layoutWeight(1).alignItems(VerticalAlign.Bottom).accessibilityGroup(true)
+          .accessibilityText('当前时间 ' + formatTime(Math.floor(this.nowMs / MINUTE_MS)))
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 5 }) {
+            Image($r('app.media.ui_focus')).width(17).height(17).fillColor($r('app.color.header_ink'))
+              .accessibilityLevel('no')
+            Text(this.snapshot.activeFocus === null ? '开始专注' : this.snapshot.activeFocus.paused ?
+              '已暂停' : '专注中').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.header_ink'))
+          }.padding({ top: 8, bottom: 8, left: 10, right: 10 })
+        }.padding(0).constraintSize({ minHeight: Ui.touch }).backgroundColor($r('app.color.sidebar_selected'))
+          .borderRadius(Ui.controlRadius).border({ width: 1, color: $r('app.color.sidebar_line'), radius: Ui.controlRadius })
+          .enabled(!this.busy).onClick(this.onOpenFocus)
       }.width('100%')
-    }.width('100%')
+    }.heroSurface()
   }
 
   @Builder
   private agenda($$: TodayContent) {
-    Column({ space: 12 }) {
-      Row() {
-        Text('今日学习安排').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Blank()
-        Text($$.data.scheduled.length + ' 项安排').fontSize(13).fontColor($r('app.color.muted'))
-      }.width('100%')
+    Column({ space: 4 }) {
+      this.sectionHeader($r('app.media.ui_plan'), '学习安排',
+        $$.data.stale ? '更新计划' : $$.data.hasWeekPlan ? '周计划' : '安排本周', this.onPlan)
       if ($$.data.stale) {
-        Text('计划待更新，请根据最新进度重新生成。').fontSize(14).fontColor($r('app.color.danger'))
+        Text('计划待调整').fontSize(Ui.caption).fontColor($r('app.color.warning'))
+          .padding({ left: 9, right: 9, top: 5, bottom: 5 }).borderRadius(9)
+          .backgroundColor($r('app.color.warning_surface'))
       }
       if ($$.data.scheduled.length === 0) {
-        Text('今天还没有已确认的学习安排。').fontSize(14).fontColor($r('app.color.muted')).padding({ top: 8, bottom: 8 })
+        Text('今天没有已确认的学习安排').fontSize(14).fontColor($r('app.color.muted')).padding({ bottom: 5 })
       }
       ForEach($$.data.scheduled, (item: ScheduledTask) => { this.agendaRow(item) },
         (item: ScheduledTask): string => item.taskId + '/' + item.name + '/' + item.start + '/' + item.end +
           '/' + item.locked)
-      if (!$$.data.hasWeekPlan || $$.data.stale) {
-        ChoiceButton({ label: $$.data.stale ? '更新周计划' : '生成本周计划', locked: this.busy,
-          selected: true, onTap: this.onPlan })
-      }
-    }.alignItems(HorizontalAlign.Start).frostedSurface()
+    }.alignItems(HorizontalAlign.Start).frostedSurface().padding({ left: Ui.pad, right: Ui.pad, top: 8, bottom: 12 })
   }
 
   @Builder
-  private deadlineCards($$: TodayContent) {
-    Column({ space: 14 }) {
-      Column({ space: 12 }) {
-        Row() {
-          Text('即将截止').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-          Blank()
-          Text('48 小时内').fontSize(12).fontColor($r('app.color.muted'))
-        }.width('100%')
-        if ($$.data.upcoming.length === 0) {
-          Text('未来 48 小时没有到期任务。').fontSize(14).fontColor($r('app.color.muted'))
-        }
-        ForEach($$.data.upcoming, (item: Task) => { this.taskRow(item, 0) }, taskKey)
-      }.alignItems(HorizontalAlign.Start).frostedSurface()
-      Column({ space: 12 }) {
-        Text('本周未安排').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        if ($$.data.unscheduled.length === 0) {
-          Text($$.data.hasWeekPlan ? '当前没有未安排的任务。' : '确认周计划后，在这里查看未安排的任务。')
-            .fontSize(14).fontColor($r('app.color.muted'))
-        }
-        ForEach($$.data.unscheduled, (item: Task) => {
-          this.taskRow(item, $$.data.unscheduledMinutes.get(item.id) ?? 0)
-        }, (item: Task): string => taskKey(item) + '/' + $$.data.unscheduledMinutes.get(item.id))
-      }.alignItems(HorizontalAlign.Start).frostedSurface()
-    }.width('100%')
-  }
-
-  private goalMinutes(): number {
-    return this.snapshot.weeklyGoalMinutes ?? DEFAULT_WEEKLY_GOAL_MINUTES;
-  }
-
-  private goalPercent(totalMs: number): number {
-    return Math.min(100, Math.round((totalMs / (this.goalMinutes() * MINUTE_MS)) * 100));
+  private recentCard($$: TodayContent) {
+    Column({ space: 6 }) {
+      this.sectionHeader($r('app.media.ui_task'), '近期任务', '新增任务', this.onNewTask)
+      if ($$.data.upcoming.length === 0 && $$.data.unscheduled.length === 0) {
+        Text('未来 48 小时没有到期任务').fontSize(14).fontColor($r('app.color.muted')).padding({ bottom: 5 })
+      }
+      ForEach(this.recentTasks($$.data), (item: TaskPreview) => {
+        this.taskRow(item)
+      }, (item: TaskPreview): string => taskKey(item.task) + '/' + item.dueSoon + '/' + item.unplanned +
+        '/' + item.unplannedMinutes)
+    }.alignItems(HorizontalAlign.Start).frostedSurface().padding({ left: Ui.pad, right: Ui.pad, top: 8, bottom: 12 })
   }
 
   @Builder
   private progressCard($$: TodayContent) {
-    Column({ space: 12 }) {
+    Column({ space: 8 }) {
+      this.sectionHeader($r('app.media.ui_review'), '本周进展', '查看复盘', this.onReview)
       Row({ space: 8 }) {
-        Text('本周学习进展').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Blank()
-        Text('连续 ' + $$.streak + ' 天').fontSize(12).fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.accent')).padding({ left: 10, right: 10, top: 4, bottom: 4 })
-          .borderRadius(12).backgroundColor($r('app.color.scheduled_surface'))
+        Text(($$.review.totalMs > 0 && $$.review.totalMs < MINUTE_MS ? '<1' : String(Math.floor($$.review.totalMs / MINUTE_MS))) + ' / ' +
+          (this.snapshot.weeklyGoalMinutes ?? DEFAULT_WEEKLY_GOAL_MINUTES) + ' 分钟')
+          .fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).layoutWeight(1)
+        Text('连续 ' + $$.streak + ' 天').fontSize(Ui.caption).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.success'))
       }.width('100%')
-      Row({ space: 8 }) {
-        Text('周目标 ' + Math.floor($$.review.totalMs / MINUTE_MS) + ' / ' + this.goalMinutes() + ' 分钟')
-          .fontSize(13).fontColor($r('app.color.muted')).layoutWeight(1)
-        Text(this.goalPercent($$.review.totalMs) + '%').fontSize(13).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.accent'))
-      }.width('100%')
-      Stack({ alignContent: Alignment.Start }) {
-        Row().width('100%').height(8).borderRadius(4).backgroundColor($r('app.color.field'))
-        Row().width(this.goalPercent($$.review.totalMs) + '%').height(8).borderRadius(4)
-          .backgroundColor($r('app.color.accent'))
-      }.width('100%')
+      Progress({ value: Math.min($$.review.totalMs / MINUTE_MS,
+        this.snapshot.weeklyGoalMinutes ?? DEFAULT_WEEKLY_GOAL_MINUTES),
+        total: this.snapshot.weeklyGoalMinutes ?? DEFAULT_WEEKLY_GOAL_MINUTES, type: ProgressType.Linear })
+        .width('100%').color($r('app.color.accent')).backgroundColor($r('app.color.field')).style({ strokeWidth: 7 })
       Text('已完成 ' + $$.review.completed.length + ' 项 · 超期完成 ' + $$.review.lateCompleted.length +
-        ' 项 · 到期未完成 ' + $$.review.overdue.length + ' 项').fontSize(14).fontColor($r('app.color.muted'))
-      if (this.snapshot.activeFocus !== null) {
-        ChoiceButton({ label: this.snapshot.activeFocus.paused ? '继续当前专注' : '查看正在进行的专注',
-          selected: true, locked: this.busy, onTap: this.onOpenFocus })
-      }
-      Button('查看本周复盘', { type: ButtonType.Normal }).width('100%').height(44).borderRadius(22)
-        .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        .backgroundColor($r('app.color.field')).border({ width: 1, color: $r('app.color.glass_border') })
-        .enabled(!this.busy).onClick(this.onReview)
-    }.alignItems(HorizontalAlign.Start).frostedSurface()
+        ' 项 · 到期未完成 ' + $$.review.overdue.length + ' 项').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+    }.alignItems(HorizontalAlign.Start).frostedSurface().padding({ left: Ui.pad, right: Ui.pad, top: 8, bottom: Ui.pad })
   }
 
   @Builder
   private content($$: TodayContent) {
-    Column({ space: 16 }) {
+    Column({ space: Ui.gap }) {
       this.overview({ data: $$.data, review: $$.review, streak: $$.streak })
       if (this.wide) {
-        Row({ space: 16 }) {
-          Column({ space: 16 }) {
+        Row({ space: Ui.gap }) {
+          Column({ space: Ui.gap }) {
             this.todayCourses({ data: $$.data, review: $$.review, streak: $$.streak })
             this.agenda({ data: $$.data, review: $$.review, streak: $$.streak })
-          }.layoutWeight(1.2)
-          Column({ space: 16 }) {
-            this.quickActions()
-            this.deadlineCards({ data: $$.data, review: $$.review, streak: $$.streak })
+          }.layoutWeight(1.15)
+          Column({ space: Ui.gap }) {
+            this.recentCard({ data: $$.data, review: $$.review, streak: $$.streak })
             this.progressCard({ data: $$.data, review: $$.review, streak: $$.streak })
           }.layoutWeight(1)
         }.width('100%').alignItems(VerticalAlign.Top)
       } else {
         this.todayCourses({ data: $$.data, review: $$.review, streak: $$.streak })
-        this.quickActions()
         this.agenda({ data: $$.data, review: $$.review, streak: $$.streak })
-        this.deadlineCards({ data: $$.data, review: $$.review, streak: $$.streak })
+        this.recentCard({ data: $$.data, review: $$.review, streak: $$.streak })
         this.progressCard({ data: $$.data, review: $$.review, streak: $$.streak })
       }
     }.width('100%')
   }
-
 
   build() {
     Column() {
@@ -419,19 +359,18 @@ export struct FocusView {
   @Prop snapshot: PlannerSnapshot = emptySnapshot();
   @Prop nowMs: number = 0;
   @Prop busy: boolean = false;
+  @Prop selectedTaskId: number = 0;
+  @Prop settings: FocusTimerSettings = { pomodoroMode: true, pomodoroMinutes: DEFAULT_POMODORO_MINUTES };
+  onSelectTask: (taskId: number) => void = (): void => {};
+  onChangeTimer: (settings: FocusTimerSettings) => void = (): void => {};
+  onNextRound: (sessionId: number) => void = (): void => {};
   onStart: (taskId: number) => void = (): void => {};
   onPause: (sessionId: number) => void = (): void => {};
   onResume: (sessionId: number) => void = (): void => {};
-  onFinish: (sessionId: number, remaining: number) => void = (): void => {};
-  @State private feedbackSessionId: number = -1;
-  @State private remainingInput: string = '';
-  @State private editedEstimate: boolean = false;
-  @State private feedbackError: string = '';
-  @State private pomodoroMode: boolean = true;
-  @State private pomodoroMinutes: number = 25;
-  @State private roundSessionId: number = -1;
-  @State private roundBaseMs: number = 0;
-  @State private roundIndex: number = 1;
+  onClear: (sessionId: number) => void = (): void => {};
+  onNewTask: () => void = (): void => {};
+  @State private widthVp: number = 340;
+  @State private wide: boolean = false;
 
   private taskName(taskId: number): string {
     const task = this.snapshot.tasks.find((item: Task): boolean => item.id === taskId);
@@ -447,254 +386,205 @@ export struct FocusView {
     return focusElapsedMs(this.snapshot.focusSegments, focus.id, focus.paused ? Number.MAX_SAFE_INTEGER : this.nowMs);
   }
 
-  private currentRoundBase(focus: ActiveFocus): number {
-    return this.roundSessionId === focus.id ? this.roundBaseMs : 0;
+  private selectedTask(): Task | undefined {
+    return this.pending().find((task: Task): boolean => task.id === this.selectedTaskId);
   }
 
-  private currentRound(focus: ActiveFocus): number {
-    return this.roundSessionId === focus.id ? this.roundIndex : 1;
+  private timer(): FocusTimerSettings {
+    return this.snapshot.activeFocus ?? this.settings;
+  }
+
+  private timerLocked(): boolean {
+    return this.busy || this.snapshot.activeFocus?.paused === false;
   }
 
   private pomodoroState(focus: ActiveFocus): PomodoroProgress {
-    return pomodoroProgress(this.elapsed(focus), this.pomodoroMinutes, this.currentRoundBase(focus));
-  }
-
-  private startNextPomodoro(focus: ActiveFocus): void {
-    this.roundBaseMs = this.elapsed(focus);
-    this.roundIndex = this.currentRound(focus) + 1;
-    this.roundSessionId = focus.id;
-    if (focus.paused) {
-      this.onResume(focus.id);
-    }
-  }
-
-  private estimateText(focus: ActiveFocus): string {
-    return this.editedEstimate ? this.remainingInput : String(suggestedRemaining(focus.initialRemaining, this.elapsed(focus)));
-  }
-
-  private suggestsDone(focus: ActiveFocus): boolean {
-    return !this.editedEstimate && suggestedRemaining(focus.initialRemaining, this.elapsed(focus)) === 0;
-  }
-
-  private beginFeedback(focus: ActiveFocus): void {
-    this.feedbackSessionId = focus.id;
-    this.remainingInput = '';
-    this.editedEstimate = false;
-    this.feedbackError = '';
-    if (!focus.paused) {
-      this.onPause(focus.id);
-    }
-  }
-
-  private saveRemainder(focus: ActiveFocus): void {
-    const remaining = parseDuration(this.estimateText(focus));
-    if (!Number.isFinite(remaining)) {
-      this.feedbackError = '请填写 1～1440 的整数分钟，或选择「标记已完成」。';
-      return;
-    }
-    this.onFinish(focus.id, remaining);
+    return pomodoroProgress(this.elapsed(focus), focus.pomodoroMinutes, focus.roundBaseMs);
   }
 
   @Builder
   private modeSelector() {
-    Column({ space: 12 }) {
-      Row({ space: 4 }) {
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: 6 }) {
-            Image($r('app.media.tomato')).width(16).height(16).opacity(this.pomodoroMode ? 1 : 0.45)
-              .accessibilityLevel('no')
-            Text('番茄钟').fontSize(14)
-              .fontWeight(this.pomodoroMode ? FontWeight.Bold : FontWeight.Medium)
-              .fontColor(this.pomodoroMode ? $r('app.color.ink') : $r('app.color.muted'))
-          }.padding({ left: 18, right: 18, top: 9, bottom: 9 })
-        }.borderRadius(20).padding(0)
-          .backgroundColor(this.pomodoroMode ? $r('app.color.surface') : Color.Transparent)
-          .shadow(this.pomodoroMode ? { radius: 8, color: '#14103B62', offsetX: 0, offsetY: 2 } :
-            { radius: 0, color: Color.Transparent })
-          .enabled(!this.busy).onClick((): void => { this.pomodoroMode = true; })
-        Button({ type: ButtonType.Normal }) {
-          Text('自由计时').fontSize(14)
-            .fontWeight(!this.pomodoroMode ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor(!this.pomodoroMode ? $r('app.color.ink') : $r('app.color.muted'))
-            .padding({ left: 18, right: 18, top: 9, bottom: 9 })
-        }.borderRadius(20).padding(0)
-          .backgroundColor(!this.pomodoroMode ? $r('app.color.surface') : Color.Transparent)
-          .shadow(!this.pomodoroMode ? { radius: 8, color: '#14103B62', offsetX: 0, offsetY: 2 } :
-            { radius: 0, color: Color.Transparent })
-          .enabled(!this.busy).onClick((): void => { this.pomodoroMode = false; })
-      }.padding(4).borderRadius(24).backgroundColor($r('app.color.field'))
-      if (this.pomodoroMode) {
-        Row({ space: 10 }) {
-          ForEach(POMODORO_PRESETS, (minutes: number) => {
-            Button(minutes + ' 分钟', { type: ButtonType.Normal })
-              .fontSize(13).fontWeight(this.pomodoroMinutes === minutes ? FontWeight.Bold : FontWeight.Medium)
-              .fontColor(this.pomodoroMinutes === minutes ? $r('app.color.tomato') : $r('app.color.muted'))
-              .backgroundColor(this.pomodoroMinutes === minutes ? $r('app.color.tomato_soft') : Color.Transparent)
-              .border({ width: 1, color: this.pomodoroMinutes === minutes ? $r('app.color.tomato') : $r('app.color.line') })
-              .borderRadius(18).padding({ left: 16, right: 16 }).constraintSize({ minHeight: 34 })
-              .enabled(!this.busy).onClick((): void => { this.pomodoroMinutes = minutes; })
-          }, (minutes: number): string => String(minutes))
+    SegmentedTabs({ labels: ['番茄钟', '自由计时'], selectedIndex: this.timer().pomodoroMode ? 0 : 1,
+      locked: this.timerLocked(),
+      onSelect: (index: number): void => {
+        if (!this.timerLocked()) {
+          this.onChangeTimer({ pomodoroMode: index === 0, pomodoroMinutes: this.timer().pomodoroMinutes });
         }
-      }
-    }.width('100%').alignItems(HorizontalAlign.Center)
+      } }).constraintSize({ maxWidth: 330 })
   }
 
   @Builder
-  private progressFeedback($$: FocusContent) {
-    Column({ space: 12 }) {
-      Text('这项任务还需要多久？').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      PlannerField({ label: '预计剩余（分钟）', hint: '1～1440', value: this.estimateText($$.focus),
-        error: this.feedbackError, numeric: true, locked: this.busy, onValueChange: (value: string): void => {
-          this.remainingInput = value; this.editedEstimate = true; this.feedbackError = '';
-        } })
-      ChoiceButton({ label: '保存剩余耗时并结束', selected: !this.suggestsDone($$.focus), locked: this.busy,
-        onTap: (): void => this.saveRemainder($$.focus) })
-      ChoiceButton({ label: '标记已完成并结束', selected: this.suggestsDone($$.focus), locked: this.busy,
-        onTap: (): void => this.onFinish($$.focus.id, 0) })
-      Button('返回暂停状态', { type: ButtonType.Normal }).fontSize(14).fontColor($r('app.color.muted'))
-        .backgroundColor(Color.Transparent).constraintSize({ minHeight: 40 }).width('100%')
-        .enabled(!this.busy).onClick((): void => { this.feedbackSessionId = -1; })
-    }.alignItems(HorizontalAlign.Start).frostedSurface()
+  private presets() {
+    SegmentedTabs({ labels: POMODORO_PRESETS.map((minutes: number): string => minutes + ' 分钟'), compact: true,
+      selectedIndex: POMODORO_PRESETS.indexOf(this.timer().pomodoroMinutes), locked: this.timerLocked(),
+      onSelect: (index: number): void => {
+        if (!this.timerLocked()) {
+          this.onChangeTimer({ pomodoroMode: true, pomodoroMinutes: POMODORO_PRESETS[index] });
+        }
+      } }).constraintSize({ maxWidth: 330 })
   }
 
   private activeStatusText(focus: ActiveFocus, pomodoro: PomodoroProgress): string {
-    if (!this.pomodoroMode) {
+    if (!this.timer().pomodoroMode) {
       return focus.paused ? '已暂停' : '自由专注中';
     }
     if (pomodoro.completed) {
       return '本轮番茄已完成';
     }
-    return (focus.paused ? '已暂停 · ' : '') + '第 ' + this.currentRound(focus) + ' 轮';
+    return (focus.paused ? '已暂停 · ' : '专注中 · ') + '第 ' + focus.roundIndex + ' 轮';
   }
 
   private ringProgress(pomodoro: PomodoroProgress, elapsedMs: number): number {
-    if (this.pomodoroMode) {
-      return Math.round(pomodoro.ratio * 100);
+    if (this.timer().pomodoroMode) {
+      return pomodoro.ratio * 100;
     }
     const cycleMs = 60 * MINUTE_MS;
-    return Math.round(((elapsedMs % cycleMs) / cycleMs) * 100);
+    return ((elapsedMs % cycleMs) / cycleMs) * 100;
   }
 
-  private ringColor(pomodoro: PomodoroProgress): Resource {
-    if (!this.pomodoroMode) {
-      return $r('app.color.accent');
-    }
-    return pomodoro.completed ? $r('app.color.tomato_leaf') : $r('app.color.tomato');
+  // Limit the dial to the available column on split screens as well as small phones.
+  private diameter(): number {
+    const panel = this.wide && !this.snapshot.activeFocus ? (this.widthVp - Ui.gap) / 2 : this.widthVp;
+    const limit = this.snapshot.activeFocus ? (this.wide ? 304 : 252) : (this.wide ? 242 : 194);
+    return Math.max(1, Math.min(limit, panel - 2 * Ui.pad - 8));
+  }
+
+  @Builder
+  private dial($$: DialContent) {
+    Stack({ alignContent: Alignment.Center }) {
+      Progress({ value: $$.progress, total: 100, type: ProgressType.Ring })
+        .width('100%').height('100%')
+        .color($$.complete ? $r('app.color.success') : $r('app.color.accent'))
+        .backgroundColor($r('app.color.line')).style({ strokeWidth: this.wide ? 11 : 9 })
+        .accessibilityLevel('no')
+      Column({ space: 6 }) {
+        Text($$.status).fontSize(Ui.caption).fontWeight(FontWeight.Medium)
+          .fontColor($$.complete ? $r('app.color.success') : $r('app.color.muted')).textAlign(TextAlign.Center)
+        Text($$.time).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+          .maxFontSize(this.timer().pomodoroMode ? 52 : 40).minFontSize(16).maxLines(1)
+          .width('100%').textAlign(TextAlign.Center).fontFeature('"tnum" 1')
+        if ($$.detail !== '') {
+          Text($$.detail).fontSize(Ui.caption).fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
+        }
+      }.width('78%').alignItems(HorizontalAlign.Center)
+    }.width(this.diameter()).height(this.diameter()).accessibilityGroup(true)
+      .accessibilityText($$.status + '，' + (this.timer().pomodoroMode ? '番茄钟剩余 ' : '已学习 ') + $$.time + '，' + $$.detail)
   }
 
   @Builder
   private active($$: FocusContent) {
-    Column({ space: 16 }) {
-      if (!(this.feedbackSessionId === $$.focus.id && $$.focus.paused)) {
-        this.modeSelector()
-      }
-      Column({ space: 18 }) {
-        Row({ space: 6 }) {
-          Row().width(7).height(7).borderRadius(4)
-            .backgroundColor(this.pomodoroMode ? $r('app.color.tomato') : $r('app.color.accent'))
-          Text(this.taskName($$.focus.taskId) + ' · 预计 ' + $$.focus.initialRemaining + ' 分钟')
-            .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }.padding({ left: 12, right: 12, top: 6, bottom: 6 }).borderRadius(16)
-          .backgroundColor($r('app.color.field'))
-
-        Stack({ alignContent: Alignment.Center }) {
-          Progress({ value: this.ringProgress($$.pomodoro, $$.elapsedMs), total: 100, type: ProgressType.Ring })
-            .width(208).height(208)
-            .color(this.ringColor($$.pomodoro))
-            .backgroundColor($r('app.color.field'))
-            .style({ strokeWidth: 9 })
-          Column({ space: 6 }) {
-            if (this.pomodoroMode) {
-              Image($r('app.media.tomato')).width(24).height(24).accessibilityLevel('no')
-            }
-            Text(this.pomodoroMode ? countdownLabel($$.pomodoro.remainingMs) : timerLabel($$.elapsedMs))
-              .fontSize(40).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-              .accessibilityText(this.pomodoroMode ?
-                '番茄钟剩余 ' + countdownLabel($$.pomodoro.remainingMs) + '，本次实际学习 ' + elapsedLabel($$.elapsedMs) :
-                '本次实际学习 ' + elapsedLabel($$.elapsedMs))
-            Text(this.activeStatusText($$.focus, $$.pomodoro)).fontSize(13).fontWeight(FontWeight.Medium)
-              .fontColor(this.pomodoroMode && $$.pomodoro.completed ? $r('app.color.tomato_leaf') : $r('app.color.muted'))
-          }.alignItems(HorizontalAlign.Center)
-        }.width(208).height(208)
-
-        Text('累计实学 ' + elapsedLabel($$.elapsedMs)).fontSize(13).fontColor($r('app.color.muted'))
-
-        if (!(this.feedbackSessionId === $$.focus.id && $$.focus.paused)) {
-          if (this.pomodoroMode && $$.pomodoro.completed) {
-            Text('已完成 ' + this.pomodoroMinutes + ' 分钟番茄目标，可以稍作休息或开启下一轮。')
-              .fontSize(13).fontColor($r('app.color.accent')).textAlign(TextAlign.Center)
-              .width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 }).borderRadius(14)
-              .backgroundColor($r('app.color.scheduled_surface'))
-            Button('再来一轮番茄（' + this.pomodoroMinutes + ' 分钟）', { type: ButtonType.Normal })
-              .width('100%').height(48).borderRadius(24).fontSize(15).fontWeight(FontWeight.Bold)
-              .fontColor(Color.White).backgroundColor($r('app.color.tomato'))
-              .enabled(!this.busy).onClick((): void => this.startNextPomodoro($$.focus))
-          } else {
-            Button($$.focus.paused ? '继续专注' : '暂停专注', { type: ButtonType.Normal })
-              .width('100%').height(48).borderRadius(24).fontSize(15).fontWeight(FontWeight.Bold)
-              .fontColor(this.pomodoroMode ? Color.White : $r('app.color.on_accent'))
-              .backgroundColor(this.pomodoroMode ? $r('app.color.tomato') : $r('app.color.accent'))
-              .enabled(!this.busy).onClick((): void => {
-                if ($$.focus.paused) { this.onResume($$.focus.id); } else { this.onPause($$.focus.id); }
-              })
-          }
-          Row({ space: 18 }) {
-            if (this.pomodoroMode && $$.pomodoro.completed) {
-              Button($$.focus.paused ? '继续计时' : '暂停休息', { type: ButtonType.Normal })
-                .fontSize(14).fontColor($r('app.color.muted')).backgroundColor(Color.Transparent)
-                .constraintSize({ minHeight: 40 }).enabled(!this.busy).onClick((): void => {
-                  if ($$.focus.paused) { this.onResume($$.focus.id); } else { this.onPause($$.focus.id); }
-                })
-            }
-            Button('结束并记录进度', { type: ButtonType.Normal })
-              .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-              .backgroundColor(Color.Transparent).constraintSize({ minHeight: 40 })
-              .enabled(!this.busy).onClick((): void => this.beginFeedback($$.focus))
-          }.justifyContent(FlexAlign.Center)
+    Column({ space: 18 }) {
+      this.modeSelector()
+      Column({ space: 4 }) {
+        Text(this.taskName($$.focus.taskId)).fontSize(Ui.title).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
+        Text('预计 ' + $$.focus.initialRemaining + ' 分钟').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+      }.width('100%')
+      this.dial({ progress: this.ringProgress($$.pomodoro, $$.elapsedMs),
+        complete: this.timer().pomodoroMode && $$.pomodoro.completed,
+        time: this.timer().pomodoroMode ? countdownLabel($$.pomodoro.remainingMs) : timerLabel($$.elapsedMs),
+        status: this.activeStatusText($$.focus, $$.pomodoro),
+        detail: this.timer().pomodoroMode ? '已专注 ' + elapsedLabel($$.elapsedMs) : '' })
+      if (this.timer().pomodoroMode) {
+        this.presets()
+        if (!$$.focus.paused) {
+          Text('暂停后可切换时长').fontSize(Ui.caption).fontColor($r('app.color.muted'))
         }
-      }.width('100%').padding({ left: 20, right: 20, top: 24, bottom: 20 }).alignItems(HorizontalAlign.Center)
-        .borderRadius(24).backgroundColor($r('app.color.glass_surface')).backdropBlur(20)
-        .border({ width: 1.2, color: $r('app.color.glass_border') })
-        .shadow({ radius: 22, color: '#16103B62', offsetX: 0, offsetY: 8 })
-      if (this.feedbackSessionId === $$.focus.id && $$.focus.paused) {
-        this.progressFeedback({ focus: $$.focus, elapsedMs: $$.elapsedMs, pomodoro: $$.pomodoro })
       }
-    }.width('100%')
+      Column({ space: 8 }) {
+        if (this.timer().pomodoroMode && $$.pomodoro.completed) {
+          ChoiceButton({ label: '再来一轮 · ' + this.timer().pomodoroMinutes + ' 分钟', primary: true, locked: this.busy,
+            onTap: (): void => this.onNextRound($$.focus.id) })
+        }
+        Row({ space: 10 }) {
+          ChoiceButton({ label: $$.focus.paused ? '继续专注' : '暂停专注',
+            primary: !(this.timer().pomodoroMode && $$.pomodoro.completed), locked: this.busy, onTap: (): void => {
+              if ($$.focus.paused) { this.onResume($$.focus.id); } else { this.onPause($$.focus.id); }
+            } }).layoutWeight(1)
+          ChoiceButton({ label: '清空', locked: this.busy,
+            onTap: (): void => this.onClear($$.focus.id) }).layoutWeight(1)
+        }.width('100%')
+      }.width('100%').constraintSize({ maxWidth: 330 })
+    }.alignItems(HorizontalAlign.Center).frostedSurface()
+  }
+
+  @Builder
+  private readyDial() {
+    Column({ space: 16 }) {
+      this.modeSelector()
+      Text(this.selectedTask()?.name ?? '请先选择学习任务').fontSize(Ui.body).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
+      this.dial({ progress: 0, complete: false,
+        time: this.timer().pomodoroMode ? countdownLabel(this.timer().pomodoroMinutes * MINUTE_MS) : timerLabel(0),
+        status: '未开始', detail: '' })
+      if (this.timer().pomodoroMode) {
+        this.presets()
+      }
+      Column() {
+        ChoiceButton({ label: '开始', primary: true, locked: this.busy || this.selectedTask() === undefined,
+          onTap: (): void => {
+            const selected = this.selectedTask();
+            if (selected !== undefined) {
+              this.onStart(selected.id);
+            }
+          } })
+      }.width('100%').constraintSize({ maxWidth: 220 })
+    }.alignItems(HorizontalAlign.Center).frostedSurface()
+  }
+
+  @Builder
+  private taskList() {
+    Column({ space: Ui.gap }) {
+      Text('选择学习任务').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+      if (this.pending().length === 0) {
+        Text('暂无待完成任务').fontSize(14).fontColor($r('app.color.muted'))
+        ActionButton({ label: '新增任务', showIcon: true, locked: this.busy, onTap: this.onNewTask })
+      }
+      ForEach(this.pending(), (task: Task, index: number) => {
+        if (index > 0) {
+          Divider().color($r('app.color.line'))
+        }
+        Row({ space: 10 }) {
+          Column({ space: 4 }) {
+            Text(task.name).fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Text(formatDate(task.deadline) + ' 截止').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          Button(this.selectedTaskId === task.id ? '已选' : '选择', { type: ButtonType.Normal })
+            .fontSize(14).fontWeight(FontWeight.Medium)
+            .borderRadius(Ui.controlRadius).constraintSize({ minHeight: Ui.touch })
+            .backgroundColor(this.selectedTaskId === task.id ? $r('app.color.accent_soft') : $r('app.color.field'))
+            .fontColor($r('app.color.accent'))
+            .accessibilityText((this.selectedTaskId === task.id ? '已选择，' : '选择，') + task.name)
+            .enabled(!this.busy).onClick((): void => this.onSelectTask(task.id))
+        }.width('100%')
+      }, taskKey)
+    }.alignItems(HorizontalAlign.Start).frostedSurface()
   }
 
   build() {
-    Column({ space: 16 }) {
+    Column({ space: Ui.gap }) {
       if (this.snapshot.activeFocus !== null) {
         this.active({
           focus: this.snapshot.activeFocus,
           elapsedMs: this.elapsed(this.snapshot.activeFocus),
           pomodoro: this.pomodoroState(this.snapshot.activeFocus)
         })
+      } else if (this.wide) {
+        Row({ space: Ui.gap }) {
+          Column() { this.readyDial() }.layoutWeight(1)
+          Column() { this.taskList() }.layoutWeight(1)
+        }.width('100%').alignItems(VerticalAlign.Top)
       } else {
-        this.modeSelector()
-        Column({ space: 12 }) {
-          Text('选择任务开始学习').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-          if (this.pending().length === 0) {
-            Text('暂无待完成任务。请先在「任务」中添加作业或复习任务。').fontSize(14).fontColor($r('app.color.muted'))
-          }
-          ForEach(this.pending(), (task: Task) => {
-            Row({ space: 10 }) {
-              Column({ space: 5 }) {
-                Text(task.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-                Text(formatDate(task.deadline) + ' 截止')
-                  .fontSize(13).fontColor($r('app.color.muted'))
-              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              Button('开始', { type: ButtonType.Normal }).fontSize(14).fontWeight(FontWeight.Medium).borderRadius(20)
-                .padding({ left: 18, right: 18 }).constraintSize({ minHeight: 40 })
-                .backgroundColor(this.pomodoroMode ? $r('app.color.tomato') : $r('app.color.accent'))
-                .fontColor(this.pomodoroMode ? Color.White : $r('app.color.on_accent'))
-                .accessibilityText('开始专注：' + task.name).enabled(!this.busy).onClick((): void => this.onStart(task.id))
-            }.width('100%').padding({ top: 6, bottom: 6 })
-          }, taskKey)
-        }.alignItems(HorizontalAlign.Start).frostedSurface()
+        this.readyDial()
+        this.taskList()
       }
-    }.width('100%')
+    }.width('100%').onAreaChange((_old: Area, area: Area): void => {
+      const width = Number(area.width);
+      if (width > 0 && this.widthVp !== width) {
+        this.widthVp = width;
+        this.wide = width >= 640;
+      }
+    })
   }
 }
 
@@ -711,6 +601,7 @@ export struct ReviewView {
   @Prop busy: boolean = false;
   onTask: (taskId: number) => void = (): void => {};
   onSaveGoal: (minutes: number) => void = (_minutes: number): void => {};
+  @State private wide: boolean = false;
   @State private openGroup: ReviewGroup = ReviewGroup.None;
   @State private weekOffset: number = 0;
   @State private editingGoal: boolean = false;
@@ -720,10 +611,6 @@ export struct ReviewView {
 
   private selectedWeekStart(): number {
     return startOfBeijingWeek(Math.floor(this.nowMs / MINUTE_MS)) + this.weekOffset * WEEK_MINUTES;
-  }
-
-  private weekRangeLabel(monday: number): string {
-    return formatDate(monday) + ' 至 ' + formatDate(monday + 6 * DAY_MINUTES);
   }
 
   private moveReviewWeek(delta: number): void {
@@ -740,7 +627,7 @@ export struct ReviewView {
   }
 
   private goalPercent(totalMs: number): number {
-    return Math.min(100, Math.round((totalMs / (this.goalMinutes() * MINUTE_MS)) * 100));
+    return Math.min(100, Math.floor((totalMs * 100) / (this.goalMinutes() * MINUTE_MS)));
   }
 
   private openGoalEditor(): void {
@@ -774,15 +661,20 @@ export struct ReviewView {
   private summaryButton($$: ReviewMetric) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 8 }) {
-        Text($$.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Text($$.title).fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           .layoutWeight(1).textAlign(TextAlign.Start)
-        Text($$.value).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.accent'))
-        Text(this.openGroup === $$.group ? '收起' : '展开').fontSize(13).fontColor($r('app.color.muted'))
-      }.width('100%').padding({ top: 10, bottom: 10, left: 12, right: 12 })
-    }.constraintSize({ minHeight: 48 }).width('100%').backgroundColor($r('app.color.field'))
-    .border({ width: 1, color: $r('app.color.glass_border') }).borderRadius(14).enabled(!this.busy).onClick((): void => {
-      this.openGroup = this.openGroup === $$.group ? ReviewGroup.None : $$.group;
-    })
+        Text($$.value).fontSize(16).fontWeight(FontWeight.Bold)
+          .fontColor($$.group === ReviewGroup.Overdue || $$.group === ReviewGroup.Late ?
+            $r('app.color.warning') : $r('app.color.accent'))
+        Image($r('app.media.ui_next')).width(16).height(16).fillColor($r('app.color.muted'))
+          .rotate({ angle: this.openGroup === $$.group ? 90 : 0 }).accessibilityLevel('no')
+      }.width('100%').padding({ top: 10, bottom: 10, left: 6, right: 6 })
+    }.constraintSize({ minHeight: 48 }).padding(0).width('100%')
+      .accessibilityText($$.title + '，' + $$.value + (this.openGroup === $$.group ? '，收起' : '，展开'))
+      .backgroundColor(this.openGroup === $$.group ? $r('app.color.accent_soft') : Color.Transparent)
+      .borderRadius(Ui.controlRadius).enabled(!this.busy).onClick((): void => {
+        this.openGroup = this.openGroup === $$.group ? ReviewGroup.None : $$.group;
+      })
   }
 
   @Builder
@@ -799,9 +691,8 @@ export struct ReviewView {
             .fontSize(14).fontColor($r('app.color.muted'))
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.liveTask(task.id)) {
-          Button('查看', { type: ButtonType.Normal }).constraintSize({ minHeight: 48 }).fontSize(14)
-            .backgroundColor($r('app.color.field')).fontColor($r('app.color.accent')).borderRadius(10)
-            .accessibilityText('查看任务：' + task.name).enabled(!this.busy).onClick((): void => this.onTask(task.id))
+          ActionButton({ label: '查看', hint: '查看任务：' + task.name, locked: this.busy,
+            onTap: (): void => this.onTask(task.id) })
         }
       }.width('100%').padding(6)
     }, taskKey)
@@ -825,94 +716,54 @@ export struct ReviewView {
   }
 
   @Builder
-  private weekSwitcher($$: ReviewContent) {
-    Row({ space: 8 }) {
-      Button('‹', { type: ButtonType.Normal }).width(36).height(36).padding(0).borderRadius(18)
-        .fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-        .backgroundColor($r('app.color.field'))
-        .border({ width: 1, color: $r('app.color.glass_border') })
-        .accessibilityText('上一周复盘').enabled(!this.busy).onClick((): void => this.moveReviewWeek(-1))
-      Column({ space: 2 }) {
-        Text(this.weekRangeLabel($$.weekStart)).fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Row({ space: 6 }) {
-          Text(this.weekOffset === 0 ? '本周 · 北京时间' : '历史周 · 北京时间')
-            .fontSize(12).fontColor($r('app.color.muted'))
-          if (this.weekOffset < 0) {
-            Text('回到本周').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-              .onClick((): void => { this.moveReviewWeek(-this.weekOffset); })
-          }
-        }
-      }.layoutWeight(1).alignItems(HorizontalAlign.Center)
-      Button('›', { type: ButtonType.Normal }).width(36).height(36).padding(0).borderRadius(18)
-        .fontSize(20).fontWeight(FontWeight.Medium)
-        .fontColor(this.weekOffset < 0 ? $r('app.color.accent') : $r('app.color.muted'))
-        .backgroundColor($r('app.color.field'))
-        .border({ width: 1, color: $r('app.color.glass_border') })
-        .accessibilityText('下一周复盘').enabled(!this.busy && this.weekOffset < 0)
-        .onClick((): void => this.moveReviewWeek(1))
-    }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 10 }).borderRadius(20)
-      .backgroundColor($r('app.color.glass_surface')).backdropBlur(20)
-      .border({ width: 1.2, color: $r('app.color.glass_border') })
-      .shadow({ radius: 14, color: '#12103B62', offsetX: 0, offsetY: 4 })
-  }
-
-  @Builder
   private goalAndStreakCard($$: ReviewContent) {
-    Column({ space: 14 }) {
-      Column({ space: 12 }) {
-        Row({ space: 8 }) {
-          Column({ space: 4 }) {
-            Text(this.weekOffset === 0 ? '本周实学' : '该周实学').fontSize(12).fontColor($r('app.color.header_hint'))
-            Text(elapsedLabel($$.data.totalMs)).fontSize(24).fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.header_ink'))
+    Column({ space: Ui.gap }) {
+      Column({ space: 10 }) {
+        Row({ space: Ui.gap }) {
+          Column({ space: 5 }) {
+            Text(this.weekOffset === 0 ? '本周学习时长' : '该周学习时长')
+              .fontSize(Ui.caption).fontColor($r('app.color.header_hint'))
+            Text(elapsedLabel($$.data.totalMs)).fontSize(26).fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.header_ink')).maxLines(1).minFontSize(15).maxFontSize(26)
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Column({ space: 4 }) {
-            Text('连续打卡').fontSize(12).fontColor($r('app.color.header_hint'))
-            Text($$.streak + ' 天').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.sidebar_accent'))
+          Column({ space: 5 }) {
+            Text('当前连续打卡').fontSize(Ui.caption).fontColor($r('app.color.header_hint'))
+            Text($$.streak + ' 天').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.header_ink'))
           }.alignItems(HorizontalAlign.End)
         }.width('100%')
-        Stack({ alignContent: Alignment.Start }) {
-          Row().width('100%').height(6).borderRadius(3).backgroundColor($r('app.color.sidebar_line'))
-          Row().width(this.goalPercent($$.data.totalMs) + '%').height(6).borderRadius(3)
-            .backgroundColor($r('app.color.sidebar_accent'))
-        }.width('100%')
+        Progress({ value: this.goalPercent($$.data.totalMs), total: 100, type: ProgressType.Linear })
+          .width('100%').color($r('app.color.header_ink')).backgroundColor($r('app.color.sidebar_line'))
+          .style({ strokeWidth: 7 })
         Row({ space: 8 }) {
-          Text('周目标 ' + Math.floor($$.data.totalMs / MINUTE_MS) + ' / ' + this.goalMinutes() + ' 分钟 · ' +
-            (this.goalPercent($$.data.totalMs) >= 100 ? '已达成' : this.goalPercent($$.data.totalMs) + '%'))
-            .fontSize(12).fontColor($r('app.color.header_hint')).layoutWeight(1)
-          Text(this.editingGoal ? '收起' : '调整目标 ›').fontSize(12).fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.sidebar_accent'))
-            .onClick((): void => {
+          Text('周目标 ' + this.goalMinutes() + ' 分钟 · ' +
+            (this.goalPercent($$.data.totalMs) >= 100 ? '已达成' : $$.data.totalMs > 0 &&
+              this.goalPercent($$.data.totalMs) === 0 ? '<1%' : this.goalPercent($$.data.totalMs) + '%'))
+            .fontSize(Ui.caption).fontColor($r('app.color.header_hint')).layoutWeight(1)
+          Button(this.editingGoal ? '收起' : '调整目标', { type: ButtonType.Normal })
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.header_ink'))
+            .padding({ left: 12, right: 12 }).constraintSize({ minHeight: Ui.touch }).borderRadius(Ui.controlRadius)
+            .backgroundColor($r('app.color.sidebar_selected')).border({ width: 1, color: $r('app.color.sidebar_line'), radius: Ui.controlRadius })
+            .enabled(!this.busy).onClick((): void => {
               if (this.editingGoal) { this.editingGoal = false; } else { this.openGoalEditor(); }
             })
         }.width('100%')
-      }.width('100%').padding(20).borderRadius(22)
-        .linearGradient({ angle: 110, colors: [[$r('app.color.header'), 0], [$r('app.color.hero_end'), 1]] })
-        .border({ width: 1, color: $r('app.color.sidebar_line') })
-        .shadow({ radius: 20, color: '#1F103B62', offsetX: 0, offsetY: 8 })
-
+      }.heroSurface()
       if (this.editingGoal) {
-        Column({ space: 12 }) {
-          Row({ space: 8 }) {
-            ForEach(WEEKLY_GOAL_PRESETS, (minutes: number) => {
-              Button(goalPresetLabel(minutes), { type: ButtonType.Normal })
-                .layoutWeight(1).constraintSize({ minHeight: 36 }).borderRadius(18).fontSize(13)
-                .fontWeight(this.goalInput === String(minutes) ? FontWeight.Bold : FontWeight.Medium)
-                .fontColor(this.goalInput === String(minutes) ? $r('app.color.on_accent') : $r('app.color.muted'))
-                .backgroundColor(this.goalInput === String(minutes) ? $r('app.color.accent') : $r('app.color.field'))
-                .enabled(!this.busy).onClick((): void => { this.goalInput = String(minutes); this.goalError = ''; })
-            }, (minutes: number): string => String(minutes))
-          }.width('100%')
+        Column({ space: Ui.gap }) {
+          SegmentedTabs({ labels: WEEKLY_GOAL_PRESETS.map((minutes: number): string => goalPresetLabel(minutes)),
+            selectedIndex: WEEKLY_GOAL_PRESETS.indexOf(Number(this.goalInput)), compact: true, locked: this.busy,
+            onSelect: (index: number): void => {
+              this.goalInput = String(WEEKLY_GOAL_PRESETS[index]);
+              this.goalError = '';
+            } })
           PlannerField({ label: '自定义每周目标（分钟）', value: this.goalInput, hint: '30～10080，默认 300',
             error: this.goalError, numeric: true, locked: this.busy,
             onValueChange: (value: string): void => { this.goalInput = value; this.goalError = ''; } })
           Row({ space: 10 }) {
-            Button('取消', { type: ButtonType.Normal }).layoutWeight(1).height(42).borderRadius(21).fontSize(14)
-              .fontColor($r('app.color.muted')).backgroundColor($r('app.color.field'))
-              .enabled(!this.busy).onClick((): void => { this.editingGoal = false; })
-            Button('保存目标', { type: ButtonType.Normal }).layoutWeight(2).height(42).borderRadius(21).fontSize(14)
-              .fontWeight(FontWeight.Bold).fontColor($r('app.color.on_accent'))
-              .backgroundColor($r('app.color.accent')).enabled(!this.busy).onClick((): void => this.submitGoal())
+            ChoiceButton({ label: '取消', locked: this.busy,
+              onTap: (): void => { this.editingGoal = false; } }).layoutWeight(1)
+            ChoiceButton({ label: '保存目标', primary: true, locked: this.busy,
+              onTap: (): void => this.submitGoal() }).layoutWeight(1)
           }.width('100%')
         }.alignItems(HorizontalAlign.Start).frostedSurface()
       }
@@ -921,79 +772,75 @@ export struct ReviewView {
 
   @Builder
   private dailyChartCard($$: ReviewContent) {
-    Column({ space: 14 }) {
+    Column({ space: Ui.gap }) {
       Row({ space: 8 }) {
-        Text('每日学习趋势').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Blank()
-        Text('点击日期查看明细').fontSize(12).fontColor($r('app.color.muted'))
+        Text('每日学习趋势').fontSize(Ui.title).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.ink')).layoutWeight(1)
+        Text('分钟').fontSize(Ui.caption).fontColor($r('app.color.muted'))
       }.width('100%')
-      Row({ space: 8 }) {
+      Row({ space: 3 }) {
         ForEach($$.analytics.days, (day: DailyStudyStat, index: number) => {
           Column({ space: 6 }) {
-            Text(dayMinutesLabel(day.totalMs)).fontSize(11)
+            Text(dayMinutesLabel(day.totalMs)).minFontSize(10).maxFontSize(12).width('100%')
               .fontColor(day.isToday ? $r('app.color.accent') : $r('app.color.muted'))
-              .maxLines(1).height(16)
-            Row().width('64%').height(barHeight(day.totalMs, $$.analytics.maxDayMs))
-              .borderRadius(99)
-              .backgroundColor(day.totalMs <= 0 ? $r('app.color.field') :
-                (day.isToday ? $r('app.color.accent') : $r('app.color.task_accent_0')))
-            Text(day.label).fontSize(12)
-              .fontWeight(day.isToday ? FontWeight.Bold : FontWeight.Normal)
+              .maxLines(1).height(18).textAlign(TextAlign.Center)
+            Row().width('55%').constraintSize({ maxWidth: 32 }).height(barHeight(day.totalMs, $$.analytics.maxDayMs))
+              .borderRadius(6)
+              .backgroundColor(day.totalMs <= 0 ? $r('app.color.line') :
+                (day.isToday || this.openDay === index ? $r('app.color.accent') : $r('app.color.task_accent_0')))
+            Text(day.label).fontSize(Ui.caption)
+              .fontWeight(day.isToday || this.openDay === index ? FontWeight.Bold : FontWeight.Normal)
               .fontColor(day.isToday ? $r('app.color.accent') : $r('app.color.muted'))
-          }.layoutWeight(1).height(152).justifyContent(FlexAlign.End).alignItems(HorizontalAlign.Center)
-            .borderRadius(10)
-            .backgroundColor(this.openDay === index ? $r('app.color.scheduled_surface') : Color.Transparent)
+          }.layoutWeight(1).height($$.data.totalMs > 0 ? 168 : 70).justifyContent(FlexAlign.End)
+            .alignItems(HorizontalAlign.Center).padding({ bottom: 7 }).borderRadius(10)
+            .backgroundColor(this.openDay === index ? $r('app.color.accent_soft') : Color.Transparent)
+            .accessibilityGroup(true)
             .accessibilityText('周' + day.label + '学习 ' + elapsedLabel(day.totalMs) +
               (this.openDay === index ? '，收起明细' : '，展开明细'))
             .onClick((): void => { this.openDay = this.openDay === index ? -1 : index; })
         }, (day: DailyStudyStat): string => day.date + '/' + day.totalMs + '/' + day.isToday + '/' + $$.analytics.maxDayMs)
-      }.width('100%').alignItems(VerticalAlign.Bottom).padding({ top: 4, bottom: 2 })
+      }.width('100%').alignItems(VerticalAlign.Bottom)
       if (this.openDay >= 0 && this.openDay < $$.analytics.days.length) {
+        Divider().color($r('app.color.line'))
         Text(formatDate($$.analytics.days[this.openDay].date) + ' · 专注明细')
-          .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        this.segmentDetails({ items: $$.analytics.days[this.openDay].segments, emptyText: '当天没有专注记录。' })
-      } else if ($$.data.totalMs === 0) {
-        Text('该周暂无专注记录，完成一次专注后这里会自动生成趋势图。')
-          .fontSize(13).fontColor($r('app.color.muted'))
+          .fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        this.segmentDetails({ items: $$.analytics.days[this.openDay].segments, emptyText: '当天没有专注记录' })
+      } else {
+        Text($$.data.totalMs === 0 ? '该周暂无专注记录' : '轻触柱形查看当天明细')
+          .fontSize(Ui.caption).fontColor($r('app.color.muted'))
       }
     }.alignItems(HorizontalAlign.Start).frostedSurface()
   }
 
   @Builder
   private taskAnalyticsCard($$: ReviewContent) {
-    Column({ space: 12 }) {
-      Text('任务按时率与耗时分布').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+    Column({ space: Ui.gap }) {
+      Text('任务完成情况').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
       if ($$.analytics.dueTotal === 0) {
-        Text('该周没有到期的学习任务。').fontSize(14).fontColor($r('app.color.muted'))
+        Text(this.weekOffset === 0 ? '本周暂无已到期或提前完成的任务' : '该周没有到期任务').fontSize(14).fontColor($r('app.color.muted'))
       } else {
         Row({ space: 8 }) {
           Text('按时完成 ' + $$.analytics.onTimeCompleted + ' / ' + $$.analytics.dueTotal + ' 项')
-            .fontSize(13).fontColor($r('app.color.muted')).layoutWeight(1)
-          Text(Math.round($$.analytics.onTimeRate * 100) + '%').fontSize(15).fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.task_accent_1'))
+            .fontSize(14).fontColor($r('app.color.muted')).layoutWeight(1)
+          Text(Math.round($$.analytics.onTimeRate * 100) + '%').fontSize(17).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.success'))
         }.width('100%')
-        Stack({ alignContent: Alignment.Start }) {
-          Row().width('100%').height(7).borderRadius(4).backgroundColor($r('app.color.field'))
-          Row().width(Math.round($$.analytics.onTimeRate * 100) + '%').height(7).borderRadius(4)
-            .backgroundColor($r('app.color.task_accent_1'))
-        }.width('100%')
+        Progress({ value: $$.analytics.onTimeRate * 100, total: 100, type: ProgressType.Linear })
+          .width('100%').color($r('app.color.success')).backgroundColor($r('app.color.field')).style({ strokeWidth: 7 })
       }
       if ($$.analytics.taskStats.length > 0) {
         Divider().color($r('app.color.line'))
-        Text('各任务实学时长占比').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.muted'))
+        Text('学习时长分布').fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
         ForEach($$.analytics.taskStats, (stat: TaskStudyStat) => {
-          Column({ space: 5 }) {
+          Column({ space: 6 }) {
             Row({ space: 8 }) {
               Text(stat.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-                .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
               Text(elapsedLabel(stat.totalMs) + ' · ' + Math.round(stat.ratio * 100) + '%')
-                .fontSize(12).fontColor($r('app.color.muted'))
+                .fontSize(Ui.caption).fontColor($r('app.color.muted'))
             }.width('100%')
-            Stack({ alignContent: Alignment.Start }) {
-              Row().width('100%').height(6).borderRadius(3).backgroundColor($r('app.color.field'))
-              Row().width(Math.max(4, Math.round(stat.ratio * 100)) + '%').height(6).borderRadius(3)
-                .backgroundColor($r('app.color.task_accent_0'))
-            }.width('100%')
+            Progress({ value: stat.ratio * 100, total: 100, type: ProgressType.Linear }).width('100%')
+              .color($r('app.color.accent')).backgroundColor($r('app.color.field')).style({ strokeWidth: 6 })
           }.width('100%')
         }, (stat: TaskStudyStat): string => stat.taskId + '/' + stat.name + '/' + stat.totalMs + '/' + stat.ratio)
       }
@@ -1001,37 +848,59 @@ export struct ReviewView {
   }
 
   @Builder
+  private details($$: ReviewContent) {
+    Column({ space: 4 }) {
+      Text('复盘明细').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        .margin({ bottom: 4 })
+      this.summaryButton({
+        title: this.weekOffset === 0 ? '本周完成的任务' : '该周完成的任务',
+        value: $$.data.completed.length + ' 项',
+        group: ReviewGroup.Completed
+      })
+      if (this.openGroup === ReviewGroup.Completed) {
+        this.taskDetails({ items: $$.data.completed })
+      }
+      Divider().color($r('app.color.line'))
+      this.summaryButton({ title: '实际学习时间', value: elapsedLabel($$.data.totalMs), group: ReviewGroup.Time })
+      if (this.openGroup === ReviewGroup.Time) {
+        this.segmentDetails({ items: $$.data.segments, emptyText: '该周暂无专注记录' })
+      }
+      Divider().color($r('app.color.line'))
+      this.summaryButton({ title: '到期后完成', value: $$.data.lateCompleted.length + ' 项', group: ReviewGroup.Late })
+      if (this.openGroup === ReviewGroup.Late) {
+        this.taskDetails({ items: $$.data.lateCompleted })
+      }
+      Divider().color($r('app.color.line'))
+      this.summaryButton({ title: '已到期未完成', value: $$.data.overdue.length + ' 项', group: ReviewGroup.Overdue })
+      if (this.openGroup === ReviewGroup.Overdue) {
+        this.taskDetails({ items: $$.data.overdue })
+      }
+    }.alignItems(HorizontalAlign.Start).frostedSurface()
+  }
+
+  @Builder
   private content($$: ReviewContent) {
-    Column({ space: 14 }) {
-      this.weekSwitcher({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+    Column({ space: Ui.gap }) {
+      WeekSwitcher({ weekStart: $$.weekStart, caption: this.weekOffset === 0 ? '本周' : '历史周',
+        busy: this.busy, disableNext: this.weekOffset === 0,
+        onMove: (delta: number): void => this.moveReviewWeek(delta),
+        onToday: (): void => this.moveReviewWeek(-this.weekOffset) })
       this.goalAndStreakCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
-      this.dailyChartCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
-      this.taskAnalyticsCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
-      Column({ space: 12 }) {
-        Text('复盘明细').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        this.summaryButton({
-          title: this.weekOffset === 0 ? '本周完成的任务' : '该周完成的任务',
-          value: $$.data.completed.length + ' 项',
-          group: ReviewGroup.Completed
-        })
-        if (this.openGroup === ReviewGroup.Completed) {
-          this.taskDetails({ items: $$.data.completed })
-        }
-        this.summaryButton({ title: '实际学习时间', value: elapsedLabel($$.data.totalMs), group: ReviewGroup.Time })
-        if (this.openGroup === ReviewGroup.Time) {
-          this.segmentDetails({ items: $$.data.segments, emptyText: '该周还没有专注记录。' })
-        }
-        Text(this.weekOffset === 0 ? '本周到期的任务' : '该周到期的任务')
-          .fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        this.summaryButton({ title: '超期完成', value: $$.data.lateCompleted.length + ' 项', group: ReviewGroup.Late })
-        if (this.openGroup === ReviewGroup.Late) {
-          this.taskDetails({ items: $$.data.lateCompleted })
-        }
-        this.summaryButton({ title: '已到期未完成', value: $$.data.overdue.length + ' 项', group: ReviewGroup.Overdue })
-        if (this.openGroup === ReviewGroup.Overdue) {
-          this.taskDetails({ items: $$.data.overdue })
-        }
-      }.alignItems(HorizontalAlign.Start).frostedSurface()
+      if (this.wide) {
+        Row({ space: Ui.gap }) {
+          Column({ space: Ui.gap }) {
+            this.dailyChartCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+            this.taskAnalyticsCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+          }.layoutWeight(1)
+          Column() {
+            this.details({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+          }.layoutWeight(1)
+        }.width('100%').alignItems(VerticalAlign.Top)
+      } else {
+        this.dailyChartCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+        this.taskAnalyticsCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+        this.details({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+      }
     }.width('100%')
   }
 
@@ -1053,6 +922,6 @@ export struct ReviewView {
         analytics: this.analyticsForSelectedWeek(),
         streak: studyStreakDays(this.snapshot.focusSegments, this.nowMs)
       })
-    }.width('100%')
+    }.width('100%').onAreaChange((_old: Area, area: Area): void => { this.wide = Number(area.width) >= 640; })
   }
 }

@@ -57,6 +57,8 @@ registerHooks({
 });
 
 const { generatePlan } = await import('../entry/src/main/ets/logic/Scheduler.ets');
+const { freeStudySlots, placeTaskInFreeSlot, tasksForFreeSlot, weekStudyWindows } =
+  await import('../entry/src/main/ets/logic/FreeTime.ets');
 const { todaySummary, weeklyReview, dailyFocusTrend, weeklyReviewForWeek, weeklyAnalytics, studyStreakDays,
   focusElapsedMs, pomodoroProgress, suggestedRemaining } =
   await import('../entry/src/main/ets/logic/Workbench.ets');
@@ -258,6 +260,99 @@ class SqliteAdapter {
   commit() { this.db.exec('COMMIT'); }
   rollBack() { this.db.exec('ROLLBACK'); }
 }
+
+test('新库首次启动兼容只能读到已提交表结构的 ArkData 连接，重开后保留数据', async () => {
+  const store = new SqliteAdapter();
+  const reader = new SqliteAdapter();
+  globalThis[storeKey] = store;
+  try {
+    const query = store.querySql.bind(store);
+    store.querySql = (sql, args) => /^PRAGMA table_info/i.test(sql)
+      ? reader.querySql(sql, args) : query(sql, args);
+    const repo = await PlannerRepository.open({});
+    store.querySql = query;
+    await repo.saveTask({ ...tasks[0], id: 0 });
+    const reopened = await PlannerRepository.open({});
+    const snapshot = await reopened.load();
+    equal(snapshot.tasks[0].name, tasks[0].name);
+    equal(snapshot.planGeneration, 0);
+    equal(snapshot.weeklyGoalMinutes, 300);
+  } finally {
+    reader.db.close();
+    store.db.close();
+    delete globalThis[storeKey];
+  }
+});
+
+test('每天有 13 个整点小时，跳过已开始或与课程和任务重叠的小时', () => {
+  const snapshot = blankSnapshot();
+  const beforeDay = minute('07:00') * MINUTE_MS;
+  const all = freeStudySlots(snapshot, week, week, beforeDay);
+  equal(all.length, 13);
+  deepStrictEqual(all[0], { start: minute('08:00'), end: minute('09:00') });
+  deepStrictEqual(all[12], { start: minute('20:00'), end: minute('21:00') });
+  snapshot.tasks = tasks;
+  snapshot.courses = [course, { ...course, id: 2, start: minute('16:50'), end: minute('17:00') }];
+  snapshot.plan = { weekStart: week, scheduled: [
+    { taskId: 2, name: tasks[1].name, start: minute('18:30'), end: minute('19:00'), durationMinutes: 30 }
+  ], unscheduled: [] };
+  deepStrictEqual(freeStudySlots(snapshot, week, week, minute('16:30') * MINUTE_MS), [
+    { start: minute('17:00'), end: minute('18:00') },
+    { start: minute('20:00'), end: minute('21:00') }
+  ]);
+  deepStrictEqual(freeStudySlots(snapshot, week, week, minute('20:00') * MINUTE_MS + 1), []);
+  equal(freeStudySlots(snapshot, week, week, minute('21:05') * MINUTE_MS, true)[0].start, minute('08:00'));
+  equal(weekStudyWindows(week).length, 7);
+  equal(weekStudyWindows(week)[6].end, minute('21:00', '2026-11-15'));
+});
+
+test('手动安排从所选小时整点开始，排除超时、冲突和已开始的选项', () => {
+  const snapshot = blankSnapshot();
+  snapshot.tasks = tasks.concat([task(4, '较长作业', '22:00', 90), task(5, '短作业', '21:00', 20)]);
+  snapshot.courses = [course];
+  snapshot.plan = { weekStart: week, scheduled: [
+    { taskId: 2, name: tasks[1].name, start: minute('18:30'), end: minute('19:00'), durationMinutes: 30 }
+  ], unscheduled: [] };
+  const slot = { start: minute('20:00'), end: minute('21:00') };
+  deepStrictEqual(tasksForFreeSlot(snapshot, week, slot, now).map((item) => item.task.id), [3, 5]);
+  const manual = placeTaskInFreeSlot(snapshot, week, slot, 3, now);
+  equal(manual.scheduled[0].taskId, 2);
+  deepStrictEqual(manual.scheduled[1], { taskId: 3, name: tasks[2].name,
+    start: minute('20:00'), end: minute('21:00'), durationMinutes: 60, locked: true });
+  const replanned = generatePlan(snapshot.courses, snapshot.tasks, weekStudyWindows(week), week, now, manual);
+  deepStrictEqual(replanned.scheduled.find((row) => row.taskId === 3), manual.scheduled[1]);
+
+  const short = placeTaskInFreeSlot(snapshot, week, slot, 5, now);
+  deepStrictEqual(short.scheduled[1], { taskId: 5, name: '短作业',
+    start: minute('20:00'), end: minute('20:20'), durationMinutes: 20, locked: true });
+  deepStrictEqual(tasksForFreeSlot({ ...snapshot, plan: short }, week, slot, now), []);
+  throws(() => placeTaskInFreeSlot(snapshot, week, slot, 1, now), /截止前/);
+  throws(() => placeTaskInFreeSlot(snapshot, week, slot, 4, now), /超过 60 分钟/);
+  throws(() => placeTaskInFreeSlot(snapshot, week, { start: minute('19:00'), end: minute('20:00') }, 3, now), /占用/);
+  throws(() => placeTaskInFreeSlot(snapshot, week, { start: minute('19:15'), end: minute('20:15') }, 3, now), /整点/);
+  throws(() => placeTaskInFreeSlot(snapshot, week, { start: minute('21:00'), end: minute('22:00') }, 3, now), /整点/);
+  throws(() => placeTaskInFreeSlot(snapshot, week, slot, 3, minute('20:00') * MINUTE_MS + 1), /已开始/);
+});
+
+test('保存手动安排可以重开读取，且不会抹掉旧周计划的待调整状态', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[2], id: 0 });
+    const initial = await repo.load();
+    equal(await repo.savePlan({ weekStart: week, scheduled: [], unscheduled: [] },
+      initial.inputRevision, initial.planGeneration), true);
+    await repo.saveCourse({ ...course, id: 0 });
+    const snapshot = await repo.load();
+    const slot = { start: minute('20:00'), end: minute('21:00') };
+    const manual = placeTaskInFreeSlot(snapshot, week, slot, snapshot.tasks[0].id, now);
+    equal(await repo.savePlan(manual, snapshot.inputRevision, snapshot.planGeneration, false), true);
+    equal(await repo.savePlan(manual, snapshot.inputRevision, snapshot.planGeneration, false), false);
+    const reloaded = await (await PlannerRepository.open({})).load();
+    deepStrictEqual(reloaded.plan, manual);
+    equal(reloaded.planRevision, snapshot.planRevision);
+    equal(reloaded.planRevision < reloaded.inputRevision, true);
+  });
+});
 
 test('录入、预览、保存、重复确认和改课后拒绝旧预览', async () => {
   const adapter = new SqliteAdapter();
@@ -484,6 +579,25 @@ test('更改任务预计耗时会更新未开始任务的排程用时，并保�
     equal(completed.durationMinutes, 150);
     equal(completed.remainingMinutes, 0);
     equal(completed.completedAt, completedAt);
+  });
+});
+
+test('标记过期任务完成后重新打开，过期任务归入已完成且其他任务仍待完成', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[0], id: 0, name: '过期作业' });
+    await repo.saveTask({ ...tasks[1], id: 0, name: '另一项作业' });
+    const original = (await repo.load()).tasks.find((item) => item.name === '过期作业');
+    const completedAt = original.deadline * MINUTE_MS + 60 * MINUTE_MS;
+    await repo.completeTask(original.id, completedAt);
+    await repo.completeTask(original.id, completedAt + MINUTE_MS);
+    const reopened = await PlannerRepository.open({});
+    const snapshot = await reopened.load();
+    const completed = snapshot.tasks.filter((item) => item.completedAt != null);
+    deepStrictEqual(completed.map((item) => [item.id, item.completedAt, item.remainingMinutes]),
+      [[original.id, completedAt, 0]]);
+    deepStrictEqual(snapshot.tasks.filter((item) => item.completedAt == null).map((item) => item.name),
+      ['另一项作业']);
   });
 });
 
@@ -812,6 +926,34 @@ test('今日显示同一任务的全部当日时段与尚未安排的剩余时�
   equal(summary.unscheduledMinutes.get(item.id), 30);
 });
 
+test('清空计时保留正时长且不结算任务，暂停区间和重复清空不计时', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[0], id: 0, remainingMinutes: 52 });
+    const before = await repo.load();
+    const taskId = before.tasks[0].id;
+    await repo.startFocus(taskId, now);
+    const first = (await repo.load()).activeFocus;
+    await repo.pauseFocus(first.id, now + 400);
+    await Promise.all([repo.finishFocus(first.id, now + MINUTE_MS), repo.finishFocus(first.id, now + MINUTE_MS)]);
+    const afterPause = await (await PlannerRepository.open({})).load();
+    equal(afterPause.activeFocus, null);
+    equal(weeklyReview(afterPause, now + MINUTE_MS).totalMs, 400);
+    deepStrictEqual(afterPause.tasks, before.tasks);
+    equal(afterPause.inputRevision, before.inputRevision);
+
+    const restart = now + 2 * MINUTE_MS;
+    await repo.startFocus(taskId, restart, { pomodoroMode: false, pomodoroMinutes: 25 });
+    const second = (await repo.load()).activeFocus;
+    await repo.finishFocus(second.id, restart + 3000);
+    const afterRunning = await repo.load();
+    equal(afterRunning.activeFocus, null);
+    equal(weeklyReview(afterRunning, restart + 10 * MINUTE_MS).totalMs, 3400);
+    deepStrictEqual(afterRunning.tasks, before.tasks);
+    equal(afterRunning.inputRevision, before.inputRevision);
+  });
+});
+
 test('专注结算写入失败可重试，并发确认完成只计一次', async () => {
   await withStore(async (store) => {
     const repo = await PlannerRepository.open({});
@@ -1122,6 +1264,68 @@ test('学期课表录入中途失败全部回滚，重试可完整录入', async
     store.executeSql = realExecute;
     equal(await repo.importCoursesOnce(SEMESTER_COURSE_SET, rows), 161);
     equal((await repo.load()).courses.length, 161);
+  });
+});
+
+test('番茄钟开始后锁定时长，暂停可重设本轮并保留累计专注时间', async () => {
+  await withStore(async () => {
+    let repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...tasks[0], id: 0 });
+    const pending = await repo.load();
+    equal(pending.activeFocus, null);
+    await repo.startFocus(pending.tasks[0].id, now, { pomodoroMode: true, pomodoroMinutes: 15 });
+    const first = (await repo.load()).activeFocus;
+    await rejects(repo.changeFocusTimer(first.id, { pomodoroMode: true, pomodoroMinutes: 45 }, now + MINUTE_MS),
+      /先暂停/);
+    await rejects(repo.startNextPomodoro(first.id, now + 2 * MINUTE_MS), /先完成/);
+    repo = await PlannerRepository.open({});
+    const reopened = (await repo.load()).activeFocus;
+    equal(reopened.pomodoroMinutes, 15);
+    equal(reopened.paused, false);
+
+    await repo.pauseFocus(first.id, now + 3 * MINUTE_MS);
+    await repo.changeFocusTimer(first.id, { pomodoroMode: true, pomodoroMinutes: 45 }, now + 8 * MINUTE_MS);
+    let saved = await (await PlannerRepository.open({})).load();
+    const paused = saved.activeFocus;
+    equal(paused.paused, true);
+    equal(paused.pomodoroMinutes, 45);
+    equal(paused.roundBaseMs, 3 * MINUTE_MS);
+    equal(focusElapsedMs(saved.focusSegments, first.id, now + 8 * MINUTE_MS), 3 * MINUTE_MS);
+    equal(pomodoroProgress(3 * MINUTE_MS, paused.pomodoroMinutes, paused.roundBaseMs).remainingMs, 45 * MINUTE_MS);
+
+    await repo.resumeFocus(first.id, now + 8 * MINUTE_MS);
+    await repo.pauseFocus(first.id, now + 53 * MINUTE_MS);
+    await repo.startNextPomodoro(first.id, now + 55 * MINUTE_MS);
+    saved = await (await PlannerRepository.open({})).load();
+    equal(saved.activeFocus.roundIndex, 2);
+    equal(saved.activeFocus.roundBaseMs, 48 * MINUTE_MS);
+    equal(saved.activeFocus.paused, false);
+    equal(saved.activeFocus.pomodoroMinutes, 45);
+    await repo.finishFocus(first.id, now + 57 * MINUTE_MS, 10);
+    equal((await repo.load()).activeFocus, null);
+    await repo.startFocus(pending.tasks[0].id, now + 58 * MINUTE_MS, { pomodoroMode: true, pomodoroMinutes: 25 });
+    equal((await repo.load()).activeFocus.pomodoroMinutes, 25);
+  });
+});
+
+test('旧版进行中的专注记录升级后保留，并使用默认 25 分钟', async () => {
+  await withStore(async (store) => {
+    await store.executeSql(`CREATE TABLE focus_sessions (
+      id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL, started_at INTEGER NOT NULL,
+      initial_remaining INTEGER NOT NULL, active_slot INTEGER UNIQUE, finished_at INTEGER
+    )`);
+    await store.executeSql(`CREATE TABLE focus_segments (
+      id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER
+    )`);
+    await store.executeSql('INSERT INTO focus_sessions VALUES (1, 7, ?, 60, 1, NULL)', [now]);
+    await store.executeSql('INSERT INTO focus_segments VALUES (1, 1, ?, NULL)', [now]);
+    const repo = await PlannerRepository.open({});
+    const current = await repo.load();
+    equal(current.activeFocus.taskId, 7);
+    equal(current.activeFocus.pomodoroMinutes, 25);
+    equal(current.activeFocus.roundIndex, 1);
+    equal(current.activeFocus.paused, false);
+    equal(focusElapsedMs(current.focusSegments, 1, now + MINUTE_MS), MINUTE_MS);
   });
 });
 

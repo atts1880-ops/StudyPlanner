@@ -1,12 +1,13 @@
 import { common } from '@kit.AbilityKit';
-import { ChoiceButton, PlannerField } from '../components/PlannerControls';
+import type { BusinessError } from '@kit.BasicServicesKit';
+import { ActionButton, ChoiceButton, PickerField, PlannerField, SegmentedTabs, Ui, WeekSwitcher } from '../components/PlannerControls';
 import { TodayView, FocusView, ReviewView } from '../components/WorkbenchViews';
 import { TaskCountdownGrid, TaskColorPicker } from '../components/TaskCountdownViews';
 import { CourseTimetable, CourseColorPicker } from '../components/CourseTimetable';
 import { SCHOOL_PERIODS, groupCoursesByName } from '../logic/Timetable';
 import type { CourseGroup } from '../logic/Timetable';
 import { buildSemesterCourses, semesterWeek, SEMESTER_COURSE_SET, SEMESTER_WEEK_COUNT } from '../data/SemesterTimetable';
-import { PlannerRepository } from '../data/PlannerRepository';
+import { PlannerRepository, PlannerStateError } from '../data/PlannerRepository';
 import { TaskReminders } from '../data/TaskReminders';
 import { currentMinute, DAY_MINUTES, formatDate, formatTime, MINUTE_MS, parseBeijing,
   startOfBeijingWeek, WEEK_MINUTES } from '../logic/BeijingTime';
@@ -14,24 +15,31 @@ import { buildRepeatedCourses, CourseRepeat } from '../logic/CourseRepeat';
 import { comparePlanTimes, hasExpiredPlanPreview } from '../logic/PlanChanges';
 import type { PlanTimeChange } from '../logic/PlanChanges';
 import { generatePlan } from '../logic/Scheduler';
+import { DEFAULT_POMODORO_MINUTES } from '../logic/Workbench';
+import type { FocusTimerSettings } from '../model/PlannerModels';
+import { freeStudySlots, placeTaskInFreeSlot, tasksForFreeSlot, unallocatedTasks, weekStudyWindows } from '../logic/FreeTime';
+import type { ManualTaskOption } from '../logic/FreeTime';
 import { parseDuration, validateRange, validateTaskSchedule } from '../logic/Validation';
-import { Availability, Course, FocusSegment, PlanLockReason, PlanLockWarning, PlanResult, PlannerSnapshot, Priority, RecordKind,
+import { Course, FocusSegment, PlanLockReason, PlanLockWarning, PlanResult, PlannerSnapshot, Priority, RecordKind,
   ScheduledTask, Task, TimeRange, TaskCategory, UnscheduledReason, UnscheduledTask } from '../model/PlannerModels';
 
 enum Page { Today, Tasks, Week, Focus, Review }
-const PAGE_TITLES: string[] = ['今日', '任务', '周计划', '专注', '复盘'];
+const REMINDER_LEADS: number[] = [0, 60, 1440];
+const TASK_PRIORITIES: Priority[] = [Priority.Low, Priority.Normal, Priority.High];
+const REPEAT_PATTERNS: CourseRepeat[] = [CourseRepeat.Every, CourseRepeat.Odd, CourseRepeat.Even];
+const PAGE_TITLES: string[] = ['今日概览', '学习任务', '周计划', '专注计时', '学习复盘'];
 enum MenuDestination { Today, Tasks, Courses, Availability, Plan, Focus, Review }
-interface MenuItem { label: string; destination: MenuDestination; }
+interface MenuItem { label: string; destination: MenuDestination; icon: Resource; }
 const STUDY_MENU: MenuItem[] = [
-  { label: '今日概览', destination: MenuDestination.Today },
-  { label: '学习任务', destination: MenuDestination.Tasks },
-  { label: '课程表', destination: MenuDestination.Courses },
-  { label: '可学习时间', destination: MenuDestination.Availability },
-  { label: '周计划', destination: MenuDestination.Plan }
+  { label: '今日概览', destination: MenuDestination.Today, icon: $r('app.media.ui_today') },
+  { label: '学习任务', destination: MenuDestination.Tasks, icon: $r('app.media.ui_task') },
+  { label: '课程表', destination: MenuDestination.Courses, icon: $r('app.media.ui_course') },
+  { label: '空闲时段', destination: MenuDestination.Availability, icon: $r('app.media.ui_clock') },
+  { label: '周计划', destination: MenuDestination.Plan, icon: $r('app.media.ui_plan') }
 ];
 const FOCUS_MENU: MenuItem[] = [
-  { label: '专注计时', destination: MenuDestination.Focus },
-  { label: '学习复盘', destination: MenuDestination.Review }
+  { label: '专注计时', destination: MenuDestination.Focus, icon: $r('app.media.ui_focus') },
+  { label: '学习复盘', destination: MenuDestination.Review, icon: $r('app.media.ui_review') }
 ];
 
 function emptySnapshot(): PlannerSnapshot {
@@ -41,7 +49,6 @@ function emptySnapshot(): PlannerSnapshot {
 
 interface PlanView {
   plan: PlanResult;
-  heading: string;
   canLock: boolean;
 }
 
@@ -74,7 +81,7 @@ function lockReasonLabel(reason: PlanLockReason): string {
     case PlanLockReason.TaskUnavailable: return '任务已完成或删除';
     case PlanLockReason.Past: return '时段已经开始或过去';
     case PlanLockReason.CourseConflict: return '与课程时间冲突';
-    case PlanLockReason.OutsideAvailability: return '当前可学习时间无法容纳该时段';
+    case PlanLockReason.OutsideAvailability: return '当前空闲时段无法容纳该任务';
     case PlanLockReason.AfterDeadline: return '时段超过任务截止时间';
     case PlanLockReason.RemainingChanged: return '剩余耗时或分段设置已变更';
   }
@@ -83,7 +90,7 @@ function lockReasonLabel(reason: PlanLockReason): string {
 function unscheduledReasonLabel(reason: UnscheduledReason): string {
   switch (reason) {
     case UnscheduledReason.Overdue: return '截止时间已过';
-    case UnscheduledReason.InsufficientTime: return '本周截止前可用时长不足';
+    case UnscheduledReason.InsufficientTime: return '本周截止前的空闲时长不足';
     case UnscheduledReason.NoContinuousSlot: return '本周截止前缺少足够的连续空档';
   }
 }
@@ -95,12 +102,11 @@ function planRangesLabel(ranges: TimeRange[]): string {
 
 @Styles function cardSurface() {
   .width('100%')
-  .padding(18)
+  .padding(Ui.pad)
   .backgroundColor($r('app.color.glass_surface'))
-  .backdropBlur(20)
-  .borderRadius(20)
-  .border({ width: 1.2, color: $r('app.color.glass_border') })
-  .shadow({ radius: 18, color: '#16103B62', offsetX: 0, offsetY: 6 })
+  .borderRadius(Ui.cardRadius)
+  .border({ width: 1, color: $r('app.color.glass_border') })
+  .shadow({ radius: 10, color: $r('app.color.shadow'), offsetY: 3 })
 }
 
 @Entry
@@ -114,6 +120,7 @@ struct Index {
   private previewPlanGeneration: number = 0;
   private scroller: Scroller = new Scroller();
   @State drawerOpen: boolean = false;
+  @State viewportHeight: number = 700;
   @State busy: boolean = false;
   @State ready: boolean = false;
   @State page: Page = Page.Today;
@@ -130,19 +137,24 @@ struct Index {
   @State notice: string = '';
   @State noticeError: boolean = false;
 
-  @State courseSheetOpen: boolean = false;
   @State courseRepeatOpen: boolean = false;
   @State courseRepeatFirst: string = '';
   @State courseRepeatLast: string = '';
   @State courseRepeatPattern: CourseRepeat = CourseRepeat.Every;
   @State courseRepeatError: string = '';
-  @State taskSheetOpen: boolean = false;
   @State taskScheduleExpanded: boolean = false;
   @State reminderLead: number = 0;
   @State reminderLoading: boolean = false;
   @State showCourseList: boolean = false;
   @State teacher: string = '';
   @State colorIndex: number = 0;
+  @State freeDayIndex: number = Math.floor((currentMinute() - startOfBeijingWeek(currentMinute())) / DAY_MINUTES);
+  @State focusTaskId: number = 0;
+  @State focusSettings: FocusTimerSettings = { pomodoroMode: true, pomodoroMinutes: DEFAULT_POMODORO_MINUTES };
+  @State manualOpen: boolean = false;
+  @State manualSlot: TimeRange = { start: 0, end: 0 };
+  @State manualTaskId: number = 0;
+  @State manualError: string = '';
   @State editorOpen: boolean = false;
   @State editId: number = 0;
   @State name: string = '';
@@ -172,6 +184,11 @@ struct Index {
   onBackPress(): boolean {
     if (this.drawerOpen) {
       this.drawerOpen = false;
+      return true;
+    }
+    if (!this.editorOpen && !this.busy && this.page === Page.Tasks && this.detailId > 0) {
+      this.detailId = 0;
+      this.scroller.scrollEdge(Edge.Top);
       return true;
     }
     return false;
@@ -233,7 +250,7 @@ struct Index {
       const snapshot = await repository.load();
       this.snapshot = snapshot;
       this.ready = true;
-      this.message(added >= 0 ? `本学期课表已录入，共 ${semesterCourses.length} 次课程，新增 ${added} 次。` : '');
+      this.message(added >= 0 ? `本学期课表已录入，新增 ${added} 次课程` : '');
       this.reconcileTaskReminders(snapshot.tasks);
     } catch (error) {
       this.message('无法读取本地数据，请重试。', true);
@@ -245,7 +262,7 @@ struct Index {
 
   private navigate(page: Page): void {
     this.drawerOpen = false;
-    this.taskSheetOpen = false;
+    this.manualOpen = false;
     if (this.page !== page) {
       this.editorOpen = false;
       this.detailId = 0;
@@ -275,6 +292,7 @@ struct Index {
     const current = startOfBeijingWeek(currentMinute());
     if (this.week !== current) {
       this.week = current;
+      this.freeDayIndex = this.initialFreeDay();
       this.previewReady = false;
     }
   }
@@ -348,11 +366,11 @@ struct Index {
     }
   }
 
-  private async updateData(action: (r: PlannerRepository) => Promise<void>, success: string,
-    removeReminderFor: number = 0): Promise<void> {
+  private async updateData(operation: string, action: (r: PlannerRepository) => Promise<void>,
+    success: string, removeReminderFor: number = 0): Promise<boolean> {
     const repository = this.repository;
     if (repository === null || !this.ready || this.busy) {
-      return;
+      return false;
     }
     this.busy = true;
     this.message('');
@@ -368,33 +386,100 @@ struct Index {
         this.snapshot = snapshot;
         this.nowMs = Date.now();
         this.message(reminderWarning === '' ? success : `${success} ${reminderWarning}`, reminderWarning !== '');
+        return true;
       } catch (error) {
         this.ready = false;
         this.previewReady = false;
         this.message('记录已保存，请重新加载本地数据。', true);
+        return false;
       }
     } catch (error) {
-      this.message('操作未完成，请检查当前任务状态后重试。', true);
-      console.error(`Planner action failed: ${(error as Error).message}`);
+      const failure = error as BusinessError;
+      if (error instanceof PlannerStateError) {
+        this.message(error.message, true);
+      } else if (failure.code === 14800024) {
+        this.message('本地数据库正忙，请稍后重试。', true);
+      } else if (failure.code === 14800028 || failure.code === 14800021 ||
+        failure.message?.startsWith('SQLite:') === true) {
+        this.message('本地数据库操作失败。请重新打开学程后重试。', true);
+      } else {
+        this.message(operation + '失败，请重试。', true);
+      }
+      console.error(`Planner action failed (${operation}, code=${failure.code}): ${failure.message}`);
+      return false;
     } finally {
       this.busy = false;
     }
   }
 
-  private startFocus(id: number): void {
+  private async markTaskCompleted(id: number): Promise<void> {
+    const updated = await this.updateData('标记完成',
+      (repository: PlannerRepository): Promise<void> => repository.completeTask(id, Date.now()), '任务已完成。', id);
+    if (!updated) {
+      return;
+    }
+    const completed = this.snapshot.tasks.some((task: Task): boolean => task.id === id && task.completedAt != null);
+    if (!completed) {
+      this.message('未能读回任务的完成状态，请重试。', true);
+      return;
+    }
+    this.completedList = true;
+    this.detailId = 0;
+    this.scroller.scrollEdge(Edge.Top);
+  }
+
+  private prepareFocus(id: number): void {
     const active = this.snapshot.activeFocus;
     this.navigate(Page.Focus);
     if (active !== null) {
       if (active.taskId !== id) {
-        this.message('请先结束当前专注，再开始另一项任务。');
+        this.message('请先结束当前专注，再切换任务。');
       }
       return;
     }
-    this.updateData((r: PlannerRepository): Promise<void> => r.startFocus(id, Date.now()), '');
+    this.focusTaskId = id;
+  }
+
+  private startFocus(id: number): void {
+    const settings = this.focusSettings;
+    this.updateData('开始专注', (r: PlannerRepository): Promise<void> => r.startFocus(id, Date.now(), settings), '');
+  }
+
+  private async changeFocusTimer(settings: FocusTimerSettings): Promise<void> {
+    const active = this.snapshot.activeFocus;
+    if (active === null) {
+      this.focusSettings = settings;
+    } else if (active.paused &&
+      await this.updateData('切换专注设置', (r: PlannerRepository): Promise<void> =>
+        r.changeFocusTimer(active.id, settings, Date.now()), '')) {
+      this.focusSettings = settings;
+    }
+  }
+
+  private clearFocus(id: number): void {
+    const focus = this.snapshot.activeFocus;
+    if (focus?.id !== id) {
+      return;
+    }
+    this.focusTaskId = focus.taskId;
+    this.focusSettings = { pomodoroMode: focus.pomodoroMode, pomodoroMinutes: focus.pomodoroMinutes };
+    this.updateData('清空计时', (r: PlannerRepository): Promise<void> => r.finishFocus(id, Date.now()),
+      '计时已清空，专注时间已保留。');
   }
 
   private message(text: string, error: boolean = false): void {
     this.noticeError = error;
+    if (!error && (text === '记录已保存。' || text === '记录已删除。' || text === '学习计划已保存。' ||
+      text === '每周学习目标已保存。' || text === '已锁定该时段。' || text === '已解锁该时段。' ||
+      text === '计时已清空，专注时间已保留。' || text.startsWith('本学期课表已录入'))) {
+      this.notice = '';
+      try {
+        this.getUIContext().getPromptAction().showToast({ message: text, duration: 2000 });
+      } catch {
+        this.notice = text;
+      }
+      return;
+    }
     this.notice = text;
   }
 
@@ -428,9 +513,7 @@ struct Index {
     this.remainingEdited = false;
     this.category = TaskCategory.Unclassified;
     this.clearFieldErrors();
-    this.courseSheetOpen = this.kind === RecordKind.Course;
-    this.taskSheetOpen = this.kind === RecordKind.Task;
-    this.editorOpen = this.kind === RecordKind.Availability;
+    this.editorOpen = true;
     this.message('');
     this.scroller.scrollEdge(Edge.Top);
   }
@@ -480,14 +563,6 @@ struct Index {
     this.remaining = String(item.remainingMinutes ?? item.durationMinutes);
     this.colorIndex = item.colorIndex ?? 0;
     this.category = item.category ?? TaskCategory.Unclassified;
-  }
-
-  private editAvailability(item: Availability): void {
-    this.newRecord();
-    this.editId = item.id;
-    this.date = formatDate(item.start);
-    this.startTime = formatTime(item.start);
-    this.endTime = formatTime(item.end);
   }
 
   private selectKind(kind: RecordKind): void {
@@ -573,7 +648,7 @@ struct Index {
             }
             const result = await repository.saveRepeatedCourses(courses);
             if (result.added === 0) {
-              this.courseSheetOpen = false;
+              this.editorOpen = false;
               this.message(`所选的 ${result.skipped} 次课程均已存在。`);
               return;
             }
@@ -602,36 +677,10 @@ struct Index {
     }
   }
 
-  private async copyPreviousWeekAvailability(): Promise<void> {
-    const repository = this.repository;
-    if (repository === null || this.busy || !this.ready) {
-      return;
-    }
-    this.busy = true;
-    this.message('');
-    try {
-      const result = await repository.copyPreviousWeekAvailability(this.week);
-      if (result.added > 0) {
-        const skipped = result.skipped > 0 ? `，跳过 ${result.skipped} 个已有时段` : '';
-        await this.refreshAfterEdit(repository, `已沿用上一周的 ${result.added} 个时段${skipped}。`);
-      } else if (result.skipped > 0) {
-        this.message(`所选周已包含上一周的全部 ${result.skipped} 个时段。`);
-      } else {
-        this.message('上一周没有可沿用的可学习时段。');
-      }
-    } catch (error) {
-      this.message('沿用上一周的时段失败，请重试。', true);
-      console.error(`Planner availability copy failed: ${(error as Error).message}`);
-    } finally {
-      this.busy = false;
-    }
-  }
-
   private async refreshAfterEdit(repository: PlannerRepository, success: string, warning: boolean = false): Promise<void> {
     const hadPreview = this.previewReady;
     this.previewReady = false;
     this.editorOpen = false;
-    this.courseSheetOpen = false; this.taskSheetOpen = false;
     try {
       this.snapshot = await repository.load();
       this.message(hadPreview ? `${success} 原预览已失效，请重新生成计划。` : success, warning);
@@ -647,7 +696,7 @@ struct Index {
       title: `删除${kindLabel(kind)}？`,
       message: name,
       primaryButton: { value: '取消', action: (): void => {} },
-      secondaryButton: { value: '删除', action: (): void => { this.deleteRecord(kind, id); } }
+      secondaryButton: { value: '删除', fontColor: $r('app.color.danger'), action: (): void => { this.deleteRecord(kind, id); } }
     });
   }
 
@@ -672,6 +721,8 @@ struct Index {
 
   private moveWeek(weeks: number): void {
     this.week += weeks * WEEK_MINUTES;
+    this.freeDayIndex = this.initialFreeDay();
+    this.manualOpen = false;
     this.editorOpen = false;
     this.previewReady = false;
     this.message('');
@@ -679,7 +730,7 @@ struct Index {
 
   private makePreview(): void {
     const previous = this.snapshot.plan;
-    const plan = generatePlan(this.snapshot.courses, this.snapshot.tasks, this.snapshot.availability, this.week,
+    const plan = generatePlan(this.snapshot.courses, this.snapshot.tasks, weekStudyWindows(this.week), this.week,
       Date.now(), previous);
     this.preview = plan;
     this.previewChanges = comparePlanTimes(previous, plan);
@@ -767,9 +818,135 @@ struct Index {
       `${course.id}/${course.start}/${course.end}/${course.teacher}/${course.location}/${course.colorIndex}`).join('|');
   }
 
-  private weekAvailability(): Availability[] {
-    return this.snapshot.availability.filter((w: Availability): boolean =>
-      w.start < this.week + WEEK_MINUTES && w.end > this.week);
+  private initialFreeDay(): number {
+    const day = Math.floor((currentMinute() - this.week) / DAY_MINUTES);
+    return day >= 0 && day <= 6 ? day : 0;
+  }
+
+  private freeDay(): number {
+    return this.week + this.freeDayIndex * DAY_MINUTES;
+  }
+
+  private freeDayHasPassed(): boolean {
+    return this.freeDay() + DAY_MINUTES <= Math.floor(this.nowMs / MINUTE_MS);
+  }
+
+  private daySlots(): TimeRange[] {
+    return freeStudySlots(this.snapshot, this.week, this.freeDay(), this.nowMs, this.freeDayHasPassed());
+  }
+
+  private openManualSlot(slot: TimeRange): void {
+    this.manualSlot = slot;
+    this.manualTaskId = 0;
+    this.manualError = '';
+    this.manualOpen = true;
+    this.message('');
+  }
+
+  private manualOptions(): ManualTaskOption[] {
+    return tasksForFreeSlot(this.snapshot, this.week, this.manualSlot, this.nowMs);
+  }
+
+  private manualTaskName(): string {
+    const selected = this.manualOptions().find((item: ManualTaskOption): boolean => item.task.id === this.manualTaskId);
+    return selected === undefined ? '选择待安排任务' : selected.task.name + ' · ' + selected.minutes + ' 分钟';
+  }
+
+  private manualEnd(): string {
+    const selected = this.manualOptions().find((item: ManualTaskOption): boolean => item.task.id === this.manualTaskId);
+    return selected === undefined ? '' : formatTime(this.manualSlot.start + selected.minutes);
+  }
+
+  private async saveManualPlacement(replaceOtherWeek: boolean = false): Promise<void> {
+    if (this.repository === null || this.busy || !this.ready || !this.manualOpen) {
+      return;
+    }
+    if (this.manualTaskId === 0) {
+      this.manualError = '请选择一项任务。';
+      return;
+    }
+    let plan: PlanResult;
+    try {
+      plan = placeTaskInFreeSlot(this.snapshot, this.week, this.manualSlot, this.manualTaskId, Date.now());
+    } catch (error) {
+      this.manualError = (error as Error).message;
+      return;
+    }
+    const savedWeek = this.snapshot.plan?.weekStart;
+    if (savedWeek !== undefined && savedWeek !== this.week && !replaceOtherWeek) {
+      this.getUIContext().showAlertDialog({
+        title: '替换当前保存的周计划？',
+        message: '学程当前保留一份周计划。确认后会用所选周的安排替换 ' + formatDate(savedWeek) + ' 当周的计划。',
+        primaryButton: { value: '取消', action: (): void => {} },
+        secondaryButton: { value: '替换并安排', action: (): void => { this.saveManualPlacement(true); } }
+      });
+      return;
+    }
+    await this.persistManualChange(plan, '已安排到周计划。');
+  }
+
+  private askRemoveAllocation(item: ScheduledTask): void {
+    this.getUIContext().showAlertDialog({
+      title: '移出这段安排？', message: item.name + ' · ' + rangeLabel(item.start, item.end),
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '移出', action: (): void => { this.removeAllocation(item); } }
+    });
+  }
+
+  private async removeAllocation(item: ScheduledTask): Promise<void> {
+    const plan = this.snapshot.plan;
+    if (plan === null || plan.weekStart !== this.week) {
+      return;
+    }
+    const kept = plan.scheduled.filter((segment: ScheduledTask): boolean =>
+      segment.taskId !== item.taskId || segment.start !== item.start || segment.end !== item.end);
+    if (kept.length === plan.scheduled.length) {
+      return;
+    }
+    await this.persistManualChange({ weekStart: plan.weekStart, scheduled: kept,
+      unscheduled: plan.unscheduled.filter((entry: UnscheduledTask): boolean => entry.taskId !== item.taskId) },
+      '已移出这段安排，可以在空闲时段重新选择。');
+  }
+
+  private async persistManualChange(plan: PlanResult, success: string): Promise<void> {
+    const repository = this.repository;
+    if (repository === null || this.busy || !this.ready) {
+      return;
+    }
+    this.busy = true;
+    this.manualError = '';
+    try {
+      const saved = await repository.savePlan(plan, this.snapshot.inputRevision, this.snapshot.planGeneration, false);
+      if (saved) {
+        this.manualOpen = false;
+        await this.refreshAfterEdit(repository, success);
+      } else {
+        this.previewReady = false;
+        this.snapshot = await repository.load();
+        const failure = '课程或计划已变更，请重新选择时段。';
+        if (this.manualOpen) {
+          this.manualError = failure;
+        } else {
+          this.message(failure, true);
+        }
+      }
+    } catch (error) {
+      const failure = '安排保存失败，请重试。';
+      if (this.manualOpen) {
+        this.manualError = failure;
+      } else {
+        this.message(failure, true);
+      }
+      console.error('Manual plan change failed: ' + (error as Error).message);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private pendingInPlan(plan: PlanResult): ManualTaskOption[] {
+    return unallocatedTasks(this.snapshot, plan.weekStart, this.nowMs)
+      .filter((option: ManualTaskOption): boolean => !plan.unscheduled.some((item: UnscheduledTask): boolean =>
+        item.taskId === option.task.id));
   }
 
   private visibleTasks(): Task[] {
@@ -783,23 +960,32 @@ struct Index {
 
   @Builder
   private header() {
-    Row({ space: 10 }) {
-      Button({ type: ButtonType.Normal }) {
-        Column({ space: 4 }) {
-          Row().width(22).height(2).borderRadius(1).backgroundColor($r('app.color.ink'))
-          Row().width(22).height(2).borderRadius(1).backgroundColor($r('app.color.ink'))
-          Row().width(22).height(2).borderRadius(1).backgroundColor($r('app.color.ink'))
-        }.width(44).height(44).justifyContent(FlexAlign.Center)
-      }.width(44).height(44).borderRadius(10).backgroundColor($r('app.color.field'))
-        .accessibilityText('打开功能菜单').enabled(!this.busy)
-        .onClick((): void => { this.drawerOpen = true; })
-      Column({ space: 2 }) {
-        Text(this.pageTitle())
-          .fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Text('个人学习与日程规划').fontSize(12).fontColor($r('app.color.muted'))
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-    }.width('100%').padding({ top: 12, bottom: 12, left: 20, right: 20 })
-      .border({ width: { bottom: 1 }, color: $r('app.color.line') }).backgroundColor($r('app.color.surface'))
+    Row() {
+      Row({ space: 6 }) {
+        if (this.page === Page.Tasks && this.detailId > 0) {
+          ActionButton({ icon: $r('app.media.ui_next'), angle: 180, hint: '返回任务列表', locked: this.busy,
+            onTap: (): void => { this.detailId = 0; this.scroller.scrollEdge(Edge.Top); } })
+        } else {
+          ActionButton({ icon: $r('app.media.ui_menu'), hint: '打开功能菜单', locked: this.busy,
+            onTap: (): void => { this.drawerOpen = true; } })
+        }
+        Text(this.pageTitle()).fontSize(20).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.ink')).layoutWeight(1)
+        if (this.page === Page.Tasks && this.detailId === 0) {
+          ActionButton({ label: '添加', hint: '添加学习任务', showIcon: true, primary: true,
+            locked: this.busy || !this.ready, onTap: (): void => this.newRecord() })
+        } else if (this.page === Page.Week && this.manageWeek && this.kind === RecordKind.Course) {
+          ActionButton({ label: '加课', showIcon: true, primary: true, hint: '新增课程',
+            locked: this.busy || !this.ready,
+            onTap: (): void => this.createCourseAt({ start: this.week + 8 * 60, end: this.week + 9 * 60 + 45 }) })
+        } else if (this.page === Page.Today) {
+          Text('学程').fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+        }
+      }.width('100%').constraintSize({ maxWidth: Ui.contentWidth })
+        .padding({ top: 8, bottom: 8, left: 8, right: Ui.pad })
+    }.width('100%').justifyContent(FlexAlign.Center)
+      .border({ width: { bottom: 1 }, color: $r('app.color.line') })
+      .backgroundColor($r('app.color.glass_surface')).backdropBlur(14)
   }
 
   private menuDestination(): MenuDestination {
@@ -823,7 +1009,6 @@ struct Index {
 
   private selectMenu(destination: MenuDestination): void {
     this.editorOpen = false;
-    this.courseSheetOpen = false; this.taskSheetOpen = false;
     if (destination === MenuDestination.Today) {
       this.navigate(Page.Today);
     } else if (destination === MenuDestination.Tasks) {
@@ -842,11 +1027,11 @@ struct Index {
   }
 
   private pageTitle(): string {
-    if (this.page === Page.Today) {
-      return '学程 · 学习工作台';
+    if (this.page === Page.Tasks && this.detailId > 0) {
+      return '任务详情';
     }
     if (this.page === Page.Week && this.manageWeek) {
-      return this.kind === RecordKind.Course ? '课程表' : '可学习时间';
+      return this.kind === RecordKind.Course ? '课程表' : '空闲时段';
     }
     return PAGE_TITLES[this.page];
   }
@@ -856,18 +1041,19 @@ struct Index {
     ForEach(items, (item: MenuItem) => {
       Button({ type: ButtonType.Normal }) {
         Row({ space: 12 }) {
-          Row().width(3).height(18).borderRadius(2)
-            .backgroundColor(this.menuDestination() === item.destination ? $r('app.color.sidebar_accent') : Color.Transparent)
-          Text(item.label).fontSize(17)
+          Image(item.icon).width(21).height(21).accessibilityLevel('no')
+            .fillColor(this.menuDestination() === item.destination ?
+              $r('app.color.sidebar_accent') : $r('app.color.sidebar_muted'))
+          Text(item.label).fontSize(16)
             .fontWeight(this.menuDestination() === item.destination ? FontWeight.Bold : FontWeight.Medium)
             .fontColor(this.menuDestination() === item.destination ?
               $r('app.color.sidebar_accent') : $r('app.color.sidebar_ink'))
             .layoutWeight(1).textAlign(TextAlign.Start)
           if (this.menuDestination() === item.destination) {
-            Text('✓').fontSize(16).fontColor($r('app.color.sidebar_accent'))
+            Row().width(6).height(6).borderRadius(3).backgroundColor($r('app.color.sidebar_accent'))
           }
         }.width('100%').padding({ left: 12, right: 14, top: 14, bottom: 14 })
-      }.width('100%').constraintSize({ minHeight: 48 }).borderRadius(12)
+      }.width('100%').padding(0).constraintSize({ minHeight: 48 }).borderRadius(Ui.controlRadius)
         .backgroundColor(this.menuDestination() === item.destination ?
           $r('app.color.sidebar_selected') : $r('app.color.sidebar_surface'))
         .accessibilityText(item.label + (this.menuDestination() === item.destination ? '，当前页面' : ''))
@@ -885,14 +1071,10 @@ struct Index {
             Text('个人学习与日程规划').fontSize(12).fontColor($r('app.color.sidebar_muted'))
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
           Button({ type: ButtonType.Normal }) {
-            Stack({ alignContent: Alignment.Center }) {
-              Row().width(20).height(2).borderRadius(1).backgroundColor($r('app.color.sidebar_ink'))
-                .rotate({ angle: 45 })
-              Row().width(20).height(2).borderRadius(1).backgroundColor($r('app.color.sidebar_ink'))
-                .rotate({ angle: -45 })
-            }.width(24).height(24).accessibilityLevel('no-hide-descendants')
-          }.width(44).height(44).padding(0).flexShrink(0).borderRadius(10)
-            .backgroundColor($r('app.color.sidebar_surface'))
+            Image($r('app.media.ui_close')).width(24).height(24)
+              .fillColor($r('app.color.sidebar_ink')).accessibilityLevel('no')
+          }.width(Ui.touch).height(Ui.touch).padding(0).borderRadius(Ui.controlRadius)
+            .backgroundColor($r('app.color.sidebar_selected'))
             .accessibilityText('关闭功能菜单').onClick((): void => { this.drawerOpen = false; })
         }.width('100%')
         Divider().color($r('app.color.sidebar_line'))
@@ -904,7 +1086,8 @@ struct Index {
             this.menuGroup(FOCUS_MENU)
           }.width('100%').alignItems(HorizontalAlign.Start)
         }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.Top)
-      }.width('82%').constraintSize({ maxWidth: 300 }).height('100%').padding(16)
+      }.width('82%').constraintSize({ maxWidth: 320 }).height('100%').padding(Ui.pad)
+        .borderRadius({ topRight: Ui.cardRadius, bottomRight: Ui.cardRadius })
         .backgroundColor($r('app.color.sidebar_surface'))
       Blank().layoutWeight(1).height('100%').accessibilityText('关闭功能菜单')
         .onClick((): void => { this.drawerOpen = false; })
@@ -914,23 +1097,15 @@ struct Index {
   @Builder
   private taskReminderControls(item: Task) {
     Column({ space: 8 }) {
-      Text('到期提醒').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(this.reminderLoading ? '正在读取提醒…' : this.reminderLead < 0 ? '暂时无法读取系统日历提醒。' :
-        '由系统日历在截止前发送提醒。').fontSize(13).fontColor($r('app.color.muted'))
-      Row({ space: 8 }) {
-        Column() {
-          ChoiceButton({ label: '关闭', selected: !this.reminderLoading && this.reminderLead === 0,
-            locked: this.busy || this.reminderLoading, onTap: (): void => { this.setTaskReminder(item, 0); } })
-        }.layoutWeight(1)
-        Column() {
-          ChoiceButton({ label: '提前 1 小时', selected: !this.reminderLoading && this.reminderLead === 60,
-            locked: this.busy || this.reminderLoading, onTap: (): void => { this.setTaskReminder(item, 60); } })
-        }.layoutWeight(1)
-        Column() {
-          ChoiceButton({ label: '提前 1 天', selected: !this.reminderLoading && this.reminderLead === 1440,
-            locked: this.busy || this.reminderLoading, onTap: (): void => { this.setTaskReminder(item, 1440); } })
-        }.layoutWeight(1)
-      }.width('100%')
+      Text('系统日历提醒').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      if (this.reminderLoading || this.reminderLead < 0) {
+        Text(this.reminderLoading ? '正在读取提醒…' : '暂时无法读取系统日历提醒。')
+          .fontSize(Ui.caption).fontColor($r('app.color.muted'))
+      }
+      SegmentedTabs({ labels: ['关闭', '提前1小时', '提前1天'], compact: true,
+        selectedIndex: this.reminderLoading ? -1 : REMINDER_LEADS.indexOf(this.reminderLead),
+        locked: this.busy || this.reminderLoading,
+        onSelect: (index: number): void => { this.setTaskReminder(item, REMINDER_LEADS[index]); } })
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -950,14 +1125,14 @@ struct Index {
       if (archived) {
         Text('已从任务列表删除').fontSize(14).fontColor($r('app.color.muted'))
       } else if (this.activeTask(item.id)) {
-        ChoiceButton({ label: '返回当前专注', selected: true, locked: this.busy,
+        ChoiceButton({ label: '返回当前专注', primary: true, locked: this.busy,
           onTap: (): void => this.navigate(Page.Focus) })
       } else {
         if (item.completedAt == null) {
           Row({ space: 8 }) {
             Column() {
-              ChoiceButton({ label: '开始专注', selected: true, locked: this.busy,
-                onTap: (): void => this.startFocus(item.id) })
+              ChoiceButton({ label: '去专注', primary: true, locked: this.busy,
+                onTap: (): void => this.prepareFocus(item.id) })
             }.layoutWeight(1)
             Column() {
               ChoiceButton({ label: '标记完成', locked: this.busy,
@@ -965,18 +1140,19 @@ struct Index {
                   this.getUIContext().showAlertDialog({
                     title: '标记为已完成？', message: item.name,
                     primaryButton: { value: '取消', action: (): void => {} },
-                    secondaryButton: { value: '完成', action: (): void => {
-                      this.updateData((r: PlannerRepository): Promise<void> => r.completeTask(item.id, Date.now()),
-                        '任务已完成。', item.id);
-                    } }
+                    secondaryButton: { value: '完成', action: (): void => { this.markTaskCompleted(item.id); } }
                   });
                 } })
             }.layoutWeight(1)
           }.width('100%')
         }
-        this.recordActions((): void => this.editTask(item), (): void => this.askDelete(RecordKind.Task, item.id, item.name))
+        Row() {
+          Blank()
+          this.recordActions(item.name, (): void => this.editTask(item), (): void => this.askDelete(RecordKind.Task, item.id, item.name))
+        }.width('100%')
       }
       if (!archived && item.completedAt == null) {
+        Divider().color($r('app.color.line')).margin({ top: 6, bottom: 6 })
         this.taskReminderControls(item)
       }
     }.alignItems(HorizontalAlign.Start).cardSurface()
@@ -986,29 +1162,12 @@ struct Index {
   private tasksPage() {
     Column({ space: 12 }) {
       if (this.detailId > 0) {
-        ChoiceButton({ label: '返回任务列表', locked: this.busy,
-          onTap: (): void => { this.detailId = 0; } })
         ForEach(this.taskDetail(), (item: Task) => {
           this.taskCard(item, this.snapshot.archivedTasks.some((t: Task): boolean => t.id === item.id))
         }, (item: Task): string => this.taskKey(item))
       } else {
-        Row({ space: 12 }) {
-          Text('学习任务').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
-          Button('添加', { type: ButtonType.Normal }).constraintSize({ minHeight: 44, minWidth: 68 })
-            .fontSize(14).fontColor($r('app.color.accent')).backgroundColor($r('app.color.field')).borderRadius(12)
-            .accessibilityText('添加学习任务').enabled(!this.busy).onClick((): void => this.newRecord())
-        }.width('100%')
-        Row({ space: 8 }) {
-          Column() {
-            ChoiceButton({ label: '待完成', selected: !this.completedList, locked: this.busy,
-              onTap: (): void => { this.completedList = false; } })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '已完成', selected: this.completedList, locked: this.busy,
-              onTap: (): void => { this.completedList = true; } })
-          }.layoutWeight(1)
-        }.width('100%')
-
+        SegmentedTabs({ labels: ['待完成', '已完成'], selectedIndex: this.completedList ? 1 : 0,
+          locked: this.busy, onSelect: (index: number): void => { this.completedList = index === 1; } })
         if (this.visibleTasks().length === 0) {
           if (this.completedList) {
             this.empty('还没有已完成任务', '标记完成后可以在这里查看。')
@@ -1025,43 +1184,117 @@ struct Index {
   @Builder
   private weekRecords() {
     if (this.kind === RecordKind.Course) {
-      Text(`本周 ${this.weekCourseGroups().length} 门 · ${this.weekCourses().length} 次课程 · 共 ${this.snapshot.courses.length} 次已录入`)
-        .fontSize(14).fontColor($r('app.color.muted'))
-      ChoiceButton({ label: '新增课程', selected: true, locked: this.busy,
-        onTap: (): void => this.createCourseAt({ start: this.week + 8 * 60, end: this.week + 9 * 60 + 45 }) })
-      CourseTimetable({ courses: this.weekCourses(), weekStart: this.week, busy: this.busy,
+      CourseTimetable({ courses: this.weekCourses(), weekStart: this.week, busy: this.busy, viewportHeight: this.viewportHeight,
         onCreate: (range: TimeRange): void => this.createCourseAt(range),
         onEdit: (course: Course): void => this.editCourse(course) })
-      ChoiceButton({ label: this.showCourseList ? '收起课程列表' : '查看课程列表', locked: this.busy,
-        onTap: (): void => { this.showCourseList = !this.showCourseList; } })
+      Row({ space: 6 }) {
+        Text('本周 ' + this.weekCourseGroups().length + ' 门 · ' + this.weekCourses().length + ' 次' +
+          '  /  共 ' + this.snapshot.courses.length + ' 次').fontSize(Ui.caption)
+          .fontColor($r('app.color.muted')).layoutWeight(1)
+        ActionButton({ label: this.showCourseList ? '收起列表' : '课程列表', showIcon: true,
+          icon: $r('app.media.ui_next'), angle: this.showCourseList ? -90 : 90, locked: this.busy,
+          onTap: (): void => { this.showCourseList = !this.showCourseList; } })
+      }.width('100%')
       if (this.showCourseList) {
         ForEach(this.weekCourseGroups(), (group: CourseGroup) => {
           this.courseGroupCard(group)
         }, (group: CourseGroup): string => this.courseGroupKey(group))
       }
     } else {
-      if (this.editorOpen) {
-        this.editor()
-      } else {
-        Row({ space: 8 }) {
-          Column() {
-            ChoiceButton({ label: '新增可学习时段', selected: true, locked: this.busy,
-              onTap: (): void => this.newRecord() })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '沿用上一周', locked: this.busy || !this.ready,
-              onTap: (): void => { this.copyPreviousWeekAvailability(); } })
-          }.layoutWeight(1)
-        }.width('100%')
-      }
-      if (this.weekAvailability().length === 0) {
-        this.empty('本周还没有可学习时间', '可以在同一天录入多个时段。')
-      }
-      ForEach(this.weekAvailability(), (item: Availability) => {
-        this.recordCard('可学习时段', rangeLabel(item.start, item.end), (): void => this.editAvailability(item),
-          (): void => this.askDelete(RecordKind.Availability, item.id, rangeLabel(item.start, item.end)))
-      }, (item: Availability): string => `${item.id}/${item.start}/${item.end}`)
+      this.freeTimePage()
     }
+  }
+
+  @Builder
+  private freeTimePage() {
+    SegmentedTabs({ labels: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'], compact: true,
+      selectedIndex: this.freeDayIndex, locked: this.busy,
+      onSelect: (index: number): void => { this.freeDayIndex = index; this.message(''); } })
+    Row({ space: 8 }) {
+      Column({ space: 4 }) {
+        Text(this.dayLabel(this.freeDay())).fontSize(Ui.title).fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.ink'))
+        Text(this.freeDayHasPassed() ? '该日期已过去，仅供查看' : '08:00–21:00 · 每段 1 小时，任选一段')
+          .fontSize(Ui.caption).fontColor($r('app.color.muted'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      Text(this.daySlots().length + ' 段空闲').fontSize(Ui.caption).fontColor($r('app.color.accent'))
+    }.width('100%')
+    if (this.daySlots().length === 0) {
+      this.empty('当天没有整小时空档', '有课或已有安排的时段会跳过。可以切换日期。')
+    } else {
+      GridRow({ columns: { xs: 2, sm: 3, md: 4 }, gutter: 8,
+        breakpoints: { value: ['480vp', '720vp'], reference: BreakpointsReference.ComponentSize } }) {
+        ForEach(this.daySlots(), (slot: TimeRange) => {
+          GridCol() {
+            Button(formatTime(slot.start) + '–' + formatTime(slot.end), { type: ButtonType.Normal })
+              .width('100%').constraintSize({ minHeight: Ui.touch + 6 }).padding({ left: 4, right: 4 })
+              .fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+              .backgroundColor($r('app.color.glass_surface'))
+              .border({ width: 1, color: $r('app.color.glass_border'), radius: Ui.controlRadius })
+              .accessibilityText(formatTime(slot.start) + '至' + formatTime(slot.end) +
+                (this.freeDayHasPassed() ? '，仅供查看' : '，安排任务'))
+              .enabled(!this.busy && !this.freeDayHasPassed()).onClick((): void => this.openManualSlot(slot))
+          }
+        }, (slot: TimeRange): string => String(slot.start))
+      }.width('100%')
+    }
+  }
+
+  @Builder
+  private manualSheet() {
+    Column() {
+      Row() {
+        Text('安排任务').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
+        ActionButton({ icon: $r('app.media.ui_close'), hint: '关闭安排', locked: this.busy,
+          onTap: (): void => { this.manualOpen = false; } })
+      }.width('100%').padding({ left: Ui.pad, right: 8, top: 6, bottom: 6 })
+      Divider().color($r('app.color.line'))
+      Scroll() {
+        Column({ space: Ui.gap }) {
+          Text(this.dayLabel(this.manualSlot.start) + '  ' +
+            formatTime(this.manualSlot.start) + '–' + formatTime(this.manualSlot.end))
+            .fontSize(Ui.body).fontColor($r('app.color.accent')).fontWeight(FontWeight.Medium)
+          if (this.manualOptions().length === 0) {
+            Text('这一个小时没有合适的待安排任务。超过 60 分钟的任务可以使用自动排程。')
+              .fontSize(Ui.body).fontColor($r('app.color.muted'))
+          } else {
+            Select(this.manualOptions().map((option: ManualTaskOption): SelectOption =>
+              ({ value: option.task.name + ' · ' + option.minutes + ' 分钟' })))
+              .value(this.manualTaskName()).font({ size: 14 }).fontColor($r('app.color.ink'))
+              .backgroundColor($r('app.color.field')).borderRadius(Ui.controlRadius)
+              .width('100%').height(48).enabled(!this.busy)
+              .accessibilityText('选择要安排的任务')
+              .onSelect((index: number): void => {
+                const selected = this.manualOptions()[index];
+                if (selected !== undefined) {
+                  this.manualTaskId = selected.task.id;
+                  this.manualError = '';
+                }
+              })
+            if (this.manualEnd() !== '') {
+              Text('预计于 ' + this.manualEnd() + ' 结束 · 保存后锁定此时段')
+                .fontSize(Ui.caption).fontColor($r('app.color.muted'))
+            }
+          }
+          if (this.manualError !== '') {
+            Text(this.manualError).fontSize(Ui.caption).fontColor($r('app.color.danger'))
+          }
+        }.width('100%').padding(Ui.pad).alignItems(HorizontalAlign.Start)
+      }.width('100%').layoutWeight(1).align(Alignment.Top)
+      Divider().color($r('app.color.line'))
+      Row({ space: 8 }) {
+        Blank()
+        ActionButton({ label: '取消', subdued: true, locked: this.busy, onTap: (): void => { this.manualOpen = false; } })
+        ActionButton({ label: this.busy ? '保存中…' : '确认安排', primary: true,
+          locked: this.busy || this.manualTaskId === 0 || this.manualOptions().length === 0,
+          onTap: (): void => { this.saveManualPlacement(); } })
+      }.width('100%').padding(Ui.pad)
+    }.height('100%').width('100%').constraintSize({ maxWidth: 640 }).backgroundColor($r('app.color.surface'))
+  }
+
+  private dayLabel(start: number): string {
+    const day = Math.floor((start - startOfBeijingWeek(start)) / DAY_MINUTES);
+    return '周' + '一二三四五六日'.charAt(day) + '  ' + formatDate(start).slice(5);
   }
 
   @Builder
@@ -1082,39 +1315,17 @@ struct Index {
                 .fontSize(12).fontColor($r('app.color.muted'))
             }
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Button('编辑', { type: ButtonType.Normal }).width(52).constraintSize({ minHeight: 44 })
-            .padding({ left: 6, right: 6 }).fontSize(13).borderRadius(10).flexShrink(0)
-            .backgroundColor($r('app.color.field')).fontColor($r('app.color.ink'))
-            .accessibilityText('编辑' + group.name + '，' + rangeLabel(item.start, item.end))
-            .enabled(!this.busy).onClick((): void => this.editCourse(item))
-          Button('删除', { type: ButtonType.Normal }).width(52).constraintSize({ minHeight: 44 })
-            .padding({ left: 6, right: 6 }).fontSize(13).borderRadius(10).flexShrink(0)
-            .backgroundColor($r('app.color.warning_surface')).fontColor($r('app.color.danger'))
-            .accessibilityText('删除' + group.name + '，' + rangeLabel(item.start, item.end))
-            .enabled(!this.busy).onClick((): void => this.askDelete(RecordKind.Course, item.id,
-              item.name + '\n' + rangeLabel(item.start, item.end)))
+          this.recordActions(group.name + rangeLabel(item.start, item.end), (): void => this.editCourse(item),
+            (): void => this.askDelete(RecordKind.Course, item.id, item.name + '\n' + rangeLabel(item.start, item.end)))
         }.width('100%').padding({ top: 6, bottom: 6 }).alignItems(VerticalAlign.Center)
       }, (item: Course): string => String(item.id))
     }.alignItems(HorizontalAlign.Start).cardSurface()
   }
 
-  @Builder
-  private courseSheet() {
-    Scroll() {
-      Column({ space: 12 }) {
-        this.editor()
-        if (this.editId > 0) {
-          ChoiceButton({ label: '删除本次课程', locked: this.busy,
-            onTap: (): void => this.askDelete(RecordKind.Course, this.editId, this.name) })
-        }
-      }.width('100%').padding(16)
-    }.width('100%').height('100%')
-  }
-
-  private chooseTaskDate(): void {
+  private chooseDate(): void {
     this.getUIContext().getFocusController().clearFocus();
     const fallback = formatDate(currentMinute());
-    const date = Number.isNaN(parseBeijing(this.date, '00:00')) ? fallback : this.date;
+    const date = Number.isNaN(parseBeijing(this.date, '00:00')) ? fallback : this.date.trim();
     this.getUIContext().showDatePickerDialog({
       start: new Date(1970, 0, 1), end: new Date(2100, 11, 31),
       selected: new Date(Number(date.substring(0, 4)), Number(date.substring(5, 7)) - 1, Number(date.substring(8, 10))),
@@ -1145,17 +1356,23 @@ struct Index {
   @Builder
   private taskScheduleSettings() {
     Column({ space: 10 }) {
-      ChoiceButton({ label: this.taskScheduleExpanded ? '收起排程设置' : '排程设置', locked: this.busy,
+      ActionButton({ label: this.taskScheduleExpanded ? '收起排程设置' : '排程设置', showIcon: true,
+        icon: $r('app.media.ui_next'), angle: this.taskScheduleExpanded ? -90 : 90, locked: this.busy,
         onTap: (): void => {
           this.getUIContext().getFocusController().clearFocus();
           this.taskScheduleExpanded = !this.taskScheduleExpanded;
         } })
       if (this.taskScheduleExpanded) {
-        PlannerField({ label: '截止时间', value: this.endTime, hint: 'HH:mm，例如 21:00', error: this.endError,
-          locked: this.busy, onValueChange: (value: string): void => { this.endTime = value; this.endError = ''; } })
-        PlannerField({ label: '预计耗时（分钟）', value: this.duration, hint: '1～1440', error: this.durationError,
-          numeric: true, locked: this.busy,
-          onValueChange: (value: string): void => this.updateTaskDuration(value) })
+        Row({ space: Ui.gap }) {
+          Column() {
+            this.timeField(false)
+          }.layoutWeight(1)
+          Column() {
+            PlannerField({ label: '预计耗时（分钟）', value: this.duration, hint: '1～1440', error: this.durationError,
+              numeric: true, locked: this.busy,
+              onValueChange: (value: string): void => this.updateTaskDuration(value) })
+          }.layoutWeight(1)
+        }.width('100%').alignItems(VerticalAlign.Top)
         if (this.editId > 0 && !this.editingCompleted) {
           PlannerField({ label: '剩余耗时（分钟）', value: this.remaining, hint: '1～1440',
             error: this.remainingError, numeric: true, locked: this.busy,
@@ -1166,102 +1383,121 @@ struct Index {
             } })
         }
         Text('优先级').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-        Row({ space: 8 }) {
-          Column() {
-            ChoiceButton({ label: '低', selected: this.priority === Priority.Low, locked: this.busy,
-              onTap: (): void => this.choosePriority(Priority.Low) })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '普通', selected: this.priority === Priority.Normal, locked: this.busy,
-              onTap: (): void => this.choosePriority(Priority.Normal) })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '高', selected: this.priority === Priority.High, locked: this.busy,
-              onTap: (): void => this.choosePriority(Priority.High) })
-          }.layoutWeight(1)
-        }.width('100%')
+        SegmentedTabs({ labels: ['低', '普通', '高'], selectedIndex: TASK_PRIORITIES.indexOf(this.priority),
+          locked: this.busy, onSelect: (index: number): void => this.choosePriority(TASK_PRIORITIES[index]) })
         Row({ space: 8 }) {
           Column({ space: 4 }) {
             Text('允许分段排程').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
             Text('连续空档不足时，可分到多个时段。').fontSize(12).fontColor($r('app.color.muted'))
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.allowSplit }).enabled(!this.busy)
+          Toggle({ type: ToggleType.Switch, isOn: this.allowSplit }).selectedColor($r('app.color.accent')).enabled(!this.busy)
             .accessibilityText('允许分段排程').onChange((value: boolean): void => { this.allowSplit = value; })
         }.width('100%').alignItems(VerticalAlign.Center)
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
+  private chooseTime(start: boolean): void {
+    this.getUIContext().getFocusController().clearFocus();
+    const value = start ? this.startTime : this.endTime;
+    const date = Number.isNaN(parseBeijing(this.date, '00:00')) ? formatDate(currentMinute()) : this.date.trim();
+    const time = Number.isNaN(parseBeijing(date, value)) ? (start ? '19:00' : '21:00') : value.trim();
+    const selected = new Date(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10)));
+    selected.setHours(Number(time.slice(0, 2)), Number(time.slice(3)), 0, 0);
+    this.getUIContext().showTimePickerDialog({
+      selected: selected, useMilitaryTime: true,
+      onAccept: (result: TimePickerResult): void => {
+        const text = ('0' + (result.hour ?? selected.getHours())).slice(-2) + ':' +
+          ('0' + (result.minute ?? selected.getMinutes())).slice(-2);
+        if (start) {
+          this.startTime = text;
+          this.startError = '';
+        } else {
+          this.endTime = text;
+          this.endError = '';
+        }
+      }
+    });
+  }
+
   @Builder
-  private taskSheet() {
+  private timeField(start: boolean) {
+    PickerField({ label: start ? '开始时间' : this.kind === RecordKind.Task ? '截止时间' : '结束时间',
+      value: start ? this.startTime : this.endTime, hint: 'HH:mm', error: start ? this.startError : this.endError,
+      locked: this.busy, icon: $r('app.media.ui_clock'), onPick: (): void => this.chooseTime(start),
+      onValueChange: (value: string): void => {
+        if (start) {
+          this.startTime = value;
+          this.startError = '';
+        } else {
+          this.endTime = value;
+          this.endError = '';
+        }
+      } })
+  }
+
+  @Builder
+  private editorSheet() {
     Column() {
-      Row({ space: 12 }) {
-        Text(this.editId === 0 ? '添加学习任务' : '编辑学习任务').fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.ink')).layoutWeight(1)
-        Button({ type: ButtonType.Normal }) {
-          Stack({ alignContent: Alignment.Center }) {
-            Row().width(18).height(2).borderRadius(1).backgroundColor($r('app.color.muted')).rotate({ angle: 45 })
-            Row().width(18).height(2).borderRadius(1).backgroundColor($r('app.color.muted')).rotate({ angle: -45 })
-          }.width(24).height(24).accessibilityLevel('no-hide-descendants')
-        }.width(44).height(44).padding(0).borderRadius(10).backgroundColor($r('app.color.surface'))
-          .accessibilityText('关闭任务编辑').enabled(!this.busy)
-          .onClick((): void => { this.taskSheetOpen = false; })
-      }.width('100%').padding({ left: 20, right: 12, top: 8, bottom: 8 })
+      Row({ space: 8 }) {
+        Text((this.editId === 0 ? '添加' : '编辑') + kindLabel(this.kind))
+          .fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
+        ActionButton({ icon: $r('app.media.ui_close'), hint: '关闭编辑', locked: this.busy,
+          onTap: (): void => { this.editorOpen = false; } })
+      }.width('100%').padding({ left: 20, right: 12, top: 6, bottom: 6 })
       Divider().color($r('app.color.line'))
       Scroll() {
-        Column({ space: 18 }) {
-          PlannerField({ label: '名称', value: this.name, hint: '如 期末考试 / 高数作业', error: this.nameError,
-            locked: this.busy, onValueChange: (value: string): void => { this.name = value; this.nameError = ''; } })
-          Column({ space: 8 }) {
-            Text('截止日期').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: 12 }) {
-                Text(this.date).fontSize(16).fontColor($r('app.color.ink')).layoutWeight(1).textAlign(TextAlign.Start)
-                Image($r('app.media.task_calendar')).width(20).height(20).fillColor($r('app.color.muted'))
-                  .accessibilityLevel('no')
-              }.width('100%').padding({ left: 14, right: 14 })
-            }.width('100%').height(52).padding(0).borderRadius(12).backgroundColor($r('app.color.field'))
-              .border({ width: 1, color: this.dateError === '' ? $r('app.color.line') : $r('app.color.danger') }).borderRadius(12)
-              .accessibilityText('选择任务截止日期，' + this.date).enabled(!this.busy)
-              .onClick((): void => this.chooseTaskDate())
-            if (this.dateError !== '') {
-              Text(this.dateError).fontSize(13).fontColor($r('app.color.danger'))
-            }
-          }.width('100%').alignItems(HorizontalAlign.Start)
-          this.taskScheduleSettings()
-          Column({ space: 10 }) {
-            Text('颜色').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Column({ space: 14 }) {
+          if (this.kind !== RecordKind.Availability) {
+            PlannerField({ label: kindLabel(this.kind) + '名称', value: this.name,
+              hint: this.kind === RecordKind.Course ? '如 软件工程' : '如 期末考试、高数作业', error: this.nameError,
+              locked: this.busy, onValueChange: (value: string): void => { this.name = value; this.nameError = ''; } })
+          }
+          PickerField({ label: this.kind === RecordKind.Task ? '截止日期' : '日期',
+            value: this.date, hint: 'YYYY-MM-DD', error: this.dateError, icon: $r('app.media.ui_course'),
+            locked: this.busy, onPick: (): void => this.chooseDate(),
+            onValueChange: (value: string): void => { this.date = value; this.dateError = ''; } })
+          if (this.kind === RecordKind.Task) {
+            Text('卡片颜色').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
             TaskColorPicker({ selected: this.colorIndex, busy: this.busy,
               onChoose: (index: number): void => {
                 this.getUIContext().getFocusController().clearFocus();
                 this.colorIndex = index;
               } })
-          }.width('100%').alignItems(HorizontalAlign.Start)
-          if (this.noticeError) {
-            Text(this.notice).fontSize(13).fontColor($r('app.color.danger'))
+            this.taskScheduleSettings()
+          } else {
+            this.timeRangeFields()
           }
-        }.width('100%').padding(20).alignItems(HorizontalAlign.Start)
+          if (this.noticeError) {
+            Text(this.notice).fontSize(Ui.caption).fontColor($r('app.color.danger'))
+          }
+        }.width('100%').padding(Ui.pad).alignItems(HorizontalAlign.Start)
       }.width('100%').layoutWeight(1).align(Alignment.Top)
       Divider().color($r('app.color.line'))
       Row({ space: 10 }) {
+        if (this.kind === RecordKind.Course && this.editId > 0) {
+          ActionButton({ icon: $r('app.media.ui_delete'), danger: true, hint: '删除本次课程', locked: this.busy,
+            onTap: (): void => this.askDelete(RecordKind.Course, this.editId, this.name) })
+        }
         Blank()
-        Button('取消', { type: ButtonType.Normal }).constraintSize({ minHeight: 46, minWidth: 80 })
-          .fontSize(15).fontColor($r('app.color.ink')).backgroundColor($r('app.color.field')).borderRadius(23)
-          .border({ width: 1, color: $r('app.color.glass_border') })
-          .enabled(!this.busy).onClick((): void => { this.taskSheetOpen = false; })
-        Button(this.busy ? '正在保存…' : '保存', { type: ButtonType.Normal })
-          .constraintSize({ minHeight: 46, minWidth: 104 }).fontSize(15).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.on_accent')).backgroundColor($r('app.color.accent')).borderRadius(23)
-          .enabled(!this.busy).onClick((): void => { this.saveRecord(); })
-      }.width('100%').padding({ left: 20, right: 20, top: 14, bottom: 18 })
-    }.width('100%').height('100%').backgroundColor($r('app.color.glass_surface')).backdropBlur(24)
+        ActionButton({ label: '取消', subdued: true, locked: this.busy,
+          onTap: (): void => { this.editorOpen = false; } })
+        ActionButton({ label: this.busy ? '保存中…' : '保存', primary: true, locked: this.busy,
+          onTap: (): void => { this.saveRecord(); } })
+      }.width('100%').padding({ left: Ui.pad, right: Ui.pad, top: 10, bottom: 16 })
+    }.width('100%').constraintSize({ maxWidth: 640 }).height('100%')
+      .backgroundColor($r('app.color.glass_surface')).backdropBlur(18)
   }
 
   @Builder
   private courseRepeatFields() {
     Column({ space: 10 }) {
-      ChoiceButton({ label: this.courseRepeatOpen ? '关闭按周重复' : '按周重复',
-        selected: this.courseRepeatOpen, locked: this.busy, onTap: (): void => this.toggleCourseRepeat() })
+      Row() {
+        Text('按周重复').fontSize(Ui.body).fontColor($r('app.color.ink')).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.courseRepeatOpen }).selectedColor($r('app.color.accent'))
+          .accessibilityText('按周重复').enabled(!this.busy)
+          .onChange((value: boolean): void => { if (value !== this.courseRepeatOpen) { this.toggleCourseRepeat(); } })
+      }.width('100%').constraintSize({ minHeight: Ui.touch })
       if (this.courseRepeatOpen) {
         Text(`沿用所选日期的星期，按本学期第 1～${SEMESTER_WEEK_COUNT} 周录入。`)
           .fontSize(13).fontColor($r('app.color.muted'))
@@ -1275,20 +1511,12 @@ struct Index {
               onValueChange: (value: string): void => { this.courseRepeatLast = value; this.courseRepeatError = ''; } })
           }.layoutWeight(1)
         }.width('100%')
-        Row({ space: 8 }) {
-          Column() {
-            ChoiceButton({ label: '每周', selected: this.courseRepeatPattern === CourseRepeat.Every, locked: this.busy,
-              onTap: (): void => { this.courseRepeatPattern = CourseRepeat.Every; this.courseRepeatError = ''; } })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '单周', selected: this.courseRepeatPattern === CourseRepeat.Odd, locked: this.busy,
-              onTap: (): void => { this.courseRepeatPattern = CourseRepeat.Odd; this.courseRepeatError = ''; } })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '双周', selected: this.courseRepeatPattern === CourseRepeat.Even, locked: this.busy,
-              onTap: (): void => { this.courseRepeatPattern = CourseRepeat.Even; this.courseRepeatError = ''; } })
-          }.layoutWeight(1)
-        }.width('100%')
+        SegmentedTabs({ labels: ['每周', '单周', '双周'],
+          selectedIndex: REPEAT_PATTERNS.indexOf(this.courseRepeatPattern), locked: this.busy,
+          onSelect: (index: number): void => {
+            this.courseRepeatPattern = REPEAT_PATTERNS[index];
+            this.courseRepeatError = '';
+          } })
         if (this.courseRepeatError !== '') {
           Text(this.courseRepeatError).fontSize(13).fontColor($r('app.color.danger'))
         }
@@ -1297,135 +1525,102 @@ struct Index {
   }
 
   @Builder
-  private editor() {
-    Column({ space: 12 }) {
-      Text(`${this.editId === 0 ? '新增' : '编辑'}${kindLabel(this.kind)}`)
-        .fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      if (this.kind !== RecordKind.Availability) {
-        PlannerField({ label: this.kind === RecordKind.Course ? '课程名称' : '任务名称', value: this.name,
-          hint: this.kind === RecordKind.Course ? '例如 软件工程' : '例如 高数作业', error: this.nameError,
-          locked: this.busy, onValueChange: (value: string): void => { this.name = value; this.nameError = ''; } })
+  private timeRangeFields() {
+    if (this.kind === RecordKind.Course) {
+      Select(SCHOOL_PERIODS.map((period): SelectOption => ({ value: period.label })))
+        .value('按节次填入时间').font({ size: 14 }).fontColor($r('app.color.accent'))
+        .backgroundColor($r('app.color.field')).borderRadius(Ui.controlRadius).width('100%').height(48)
+        .optionFontColor($r('app.color.ink')).optionBgColor($r('app.color.surface'))
+        .selectedOptionBgColor($r('app.color.accent_soft')).selectedOptionFontColor($r('app.color.accent'))
+        .enabled(!this.busy).onSelect((index: number): void => {
+          const period = SCHOOL_PERIODS[index];
+          this.startTime = formatTime(this.week + period.start);
+          this.endTime = formatTime(this.week + period.end);
+          this.startError = '';
+          this.endError = '';
+        })
+    }
+    Row({ space: Ui.gap }) {
+      Column() {
+        this.timeField(true)
+      }.layoutWeight(1)
+      Column() {
+        this.timeField(false)
+      }.layoutWeight(1)
+    }.width('100%').alignItems(VerticalAlign.Top)
+    if (this.kind === RecordKind.Course) {
+      PlannerField({ label: '教师（选填）', value: this.teacher, hint: '教师姓名', locked: this.busy,
+        onValueChange: (value: string): void => { this.teacher = value; } })
+      PlannerField({ label: '地点（选填）', value: this.location, hint: '如 301 教室', locked: this.busy,
+        onValueChange: (value: string): void => { this.location = value; } })
+      Text('课程颜色').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+      CourseColorPicker({ selected: this.colorIndex, busy: this.busy,
+        onChoose: (index: number): void => { this.colorIndex = index; } })
+      if (this.editId === 0) {
+        this.courseRepeatFields()
       }
-      PlannerField({ label: this.kind === RecordKind.Task ? '截止日期' : '日期', value: this.date,
-        hint: 'YYYY-MM-DD', error: this.dateError, locked: this.busy,
-        onValueChange: (value: string): void => { this.date = value; this.dateError = ''; } })
-      if (this.kind === RecordKind.Course) {
-        Text('节次快捷填入').fontSize(14).fontColor($r('app.color.ink'))
-        Select(SCHOOL_PERIODS.map((period): SelectOption => ({ value: period.label })))
-          .value('选择节次，也可手动修改时间').font({ size: 14 }).width('100%')
-          .onSelect((index: number): void => {
-            const period = SCHOOL_PERIODS[index];
-            this.startTime = formatTime(this.week + period.start);
-            this.endTime = formatTime(this.week + period.end);
-            this.startError = '';
-            this.endError = '';
-          })
-      }
-      if (this.kind !== RecordKind.Task) {
-        PlannerField({ label: '开始时间', value: this.startTime, hint: 'HH:mm，例如 19:00', error: this.startError,
-          locked: this.busy, onValueChange: (value: string): void => { this.startTime = value; this.startError = ''; } })
-        PlannerField({ label: '结束时间', value: this.endTime,
-          hint: 'HH:mm，例如 21:00', error: this.endError, locked: this.busy,
-          onValueChange: (value: string): void => { this.endTime = value; this.endError = ''; } })
-      }
-      if (this.kind === RecordKind.Course) {
-        PlannerField({ label: '教师（选填）', value: this.teacher, hint: '教师姓名', locked: this.busy,
-          onValueChange: (value: string): void => { this.teacher = value; } })
-        Text('课程颜色').fontSize(14).fontColor($r('app.color.ink'))
-        CourseColorPicker({ selected: this.colorIndex, busy: this.busy,
-          onChoose: (index: number): void => { this.colorIndex = index; } })
-        PlannerField({ label: '地点（选填）', value: this.location, hint: '例如 301 教室', locked: this.busy,
-          onValueChange: (value: string): void => { this.location = value; } })
-        if (this.editId === 0) {
-          this.courseRepeatFields()
-        }
-      }
-      Row({ space: 8 }) {
-        Column() {
-          ChoiceButton({ label: '取消', locked: this.busy, onTap: (): void => { this.editorOpen = false; this.courseSheetOpen = false; this.taskSheetOpen = false; } })
-        }.layoutWeight(1)
-        Column() {
-          ChoiceButton({ label: this.busy ? '正在保存…' : '保存记录', selected: true, locked: this.busy,
-            onTap: (): void => { this.saveRecord(); } })
-        }.layoutWeight(2)
-      }.width('100%')
-    }.alignItems(HorizontalAlign.Start).cardSurface()
+    }
   }
 
   @Builder
-  private recordCard(name: string, detail: string, edit: () => void, remove: () => void) {
-    Column({ space: 8 }) {
-      Text(name).fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      Text(detail).fontSize(14).fontColor($r('app.color.muted'))
-      this.recordActions(edit, remove)
-    }.alignItems(HorizontalAlign.Start).cardSurface()
-  }
-
-  @Builder
-  private recordActions(edit: () => void, remove: () => void) {
-      Row({ space: 8 }) {
-        Button('编辑', { type: ButtonType.Normal })
-          .constraintSize({ minHeight: 48, minWidth: 64 })
-          .backgroundColor($r('app.color.field')).fontColor($r('app.color.ink')).borderRadius(10)
-          .enabled(!this.busy).onClick(edit)
-        Button('删除', { type: ButtonType.Normal })
-          .constraintSize({ minHeight: 48, minWidth: 64 })
-          .backgroundColor($r('app.color.warning_surface')).fontColor($r('app.color.danger')).borderRadius(10)
-          .enabled(!this.busy).onClick(remove)
-      }.justifyContent(FlexAlign.End).width('100%')
+  private recordActions(name: string, edit: () => void, remove: () => void) {
+    Row({ space: 2 }) {
+      ActionButton({ icon: $r('app.media.ui_edit'), hint: '编辑' + name, locked: this.busy, onTap: edit })
+      ActionButton({ icon: $r('app.media.ui_delete'), hint: '删除' + name, danger: true, locked: this.busy, onTap: remove })
+    }
   }
 
   @Builder
   private empty(title: string, hint: string) {
-    Column({ space: 6 }) {
-      Text(title).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-      Text(hint).fontSize(14).fontColor($r('app.color.muted'))
-    }.alignItems(HorizontalAlign.Start).cardSurface()
+    Column({ space: 8 }) {
+      Image(this.page === Page.Tasks ? $r('app.media.ui_task') :
+        this.manageWeek ? $r('app.media.ui_clock') : $r('app.media.ui_plan'))
+        .width(28).height(28).fillColor($r('app.color.accent')).accessibilityLevel('no').margin({ bottom: 4 })
+      Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
+      Text(hint).fontSize(Ui.caption).fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
+    }.constraintSize({ minHeight: 164 }).justifyContent(FlexAlign.Center).cardSurface()
   }
 
   @Builder
   private planPage() {
-    Column({ space: 12 }) {
-      Column({ space: 10 }) {
-        Row({ space: 8 }) {
-          Text(semesterWeek(this.week) > 0 ? `第${semesterWeek(this.week)}周` : '规划周')
-            .fontSize(14).fontColor($r('app.color.muted')).layoutWeight(1)
-          Button('<<', { type: ButtonType.Normal }).width(44).height(44).padding(0).borderRadius(10)
-            .fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-            .backgroundColor($r('app.color.field')).flexShrink(0).accessibilityText('上一周')
-            .enabled(!this.busy).onClick((): void => this.moveWeek(-1))
-          Button('>>', { type: ButtonType.Normal }).width(44).height(44).padding(0).borderRadius(10)
-            .fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-            .backgroundColor($r('app.color.field')).flexShrink(0).accessibilityText('下一周')
-            .enabled(!this.busy).onClick((): void => this.moveWeek(1))
-        }.width('100%')
-        Text(`${formatDate(this.week)}  至  ${formatDate(this.week + 6 * DAY_MINUTES)}`)
-          .fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Row({ space: 6 }) {
-          Column() {
-            ChoiceButton({ label: '安排', selected: !this.manageWeek, locked: this.busy,
-              onTap: (): void => { this.manageWeek = false; this.editorOpen = false; } })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '课程', selected: this.manageWeek && this.kind === RecordKind.Course, locked: this.busy,
-              onTap: (): void => this.selectWeekList(RecordKind.Course) })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: '可学习时间', selected: this.manageWeek && this.kind === RecordKind.Availability,
-              locked: this.busy, onTap: (): void => this.selectWeekList(RecordKind.Availability) })
-          }.layoutWeight(1.4)
-        }.width('100%')
-      }.alignItems(HorizontalAlign.Start).cardSurface()
-
+    Column({ space: Ui.gap }) {
+      WeekSwitcher({ weekStart: this.week, caption: semesterWeek(this.week) > 0 ?
+        '第 ' + semesterWeek(this.week) + ' 周' : '规划周', busy: this.busy,
+        onMove: (delta: number): void => this.moveWeek(delta),
+        onToday: (): void => {
+          const delta = (startOfBeijingWeek(currentMinute()) - this.week) / WEEK_MINUTES;
+          if (delta !== 0) {
+            this.moveWeek(delta);
+          }
+        } })
+      SegmentedTabs({ labels: ['安排', '课程', '空闲时段'],
+        selectedIndex: !this.manageWeek ? 0 : this.kind === RecordKind.Course ? 1 : 2, locked: this.busy,
+        onSelect: (index: number): void => {
+          if (index === 0) {
+            this.manageWeek = false;
+            this.message('');
+          } else {
+            this.selectWeekList(index === 1 ? RecordKind.Course : RecordKind.Availability);
+          }
+        } })
       if (!this.manageWeek) {
-        ChoiceButton({ label: this.snapshot.plan?.weekStart === this.week ? '重排预览' : '生成预览',
-          selected: true, locked: this.busy, onTap: (): void => this.makePreview() })
+        Row({ space: 8 }) {
+          Text(this.previewReady ? '预览 · 未保存' : this.snapshot.plan?.weekStart !== this.week ?
+            '尚未生成' : this.snapshot.inputRevision !== this.snapshot.planRevision ? '待调整' : '已保存')
+            .fontSize(Ui.body).fontWeight(FontWeight.Medium)
+            .fontColor(!this.previewReady && this.snapshot.plan?.weekStart === this.week &&
+              this.snapshot.inputRevision !== this.snapshot.planRevision ? $r('app.color.warning') : $r('app.color.muted'))
+            .layoutWeight(1)
+          ActionButton({ label: this.previewReady ? '刷新预览' : this.snapshot.plan?.weekStart === this.week ?
+            '重排预览' : '生成预览', primary: !this.previewReady, locked: this.busy,
+            onTap: (): void => this.makePreview() })
+        }.width('100%')
       }
       if (this.manageWeek) {
         this.weekRecords()
       } else if (this.previewReady) {
         this.previewDifferences()
-        this.planResults({ plan: this.preview, heading: '计划预览 · 未保存', canLock: false })
+        this.planResults({ plan: this.preview, canLock: false })
         Row({ space: 8 }) {
           Column() {
             ChoiceButton({ label: '取消预览', locked: this.busy, onTap: (): void => {
@@ -1434,18 +1629,19 @@ struct Index {
             } })
           }.layoutWeight(1)
           Column() {
-            ChoiceButton({ label: this.busy ? '正在保存…' : '确认保存', selected: true, locked: this.busy,
+            ChoiceButton({ label: this.busy ? '正在保存…' : '确认保存', primary: true, locked: this.busy,
               onTap: (): void => { this.confirmPlan(); } })
           }.layoutWeight(1)
-        }.width('100%')
+        }.width('100%').constraintSize({ maxWidth: 420 })
       } else if (this.snapshot.plan !== null && this.snapshot.plan.weekStart === this.week) {
-        this.planResults({ plan: this.snapshot.plan, canLock: true,
-          heading: this.snapshot.inputRevision !== this.snapshot.planRevision ? '已保存计划 · 待更新' : '已保存计划' })
         if (this.snapshot.inputRevision !== this.snapshot.planRevision) {
-          Text('录入数据已变更，请重排预览。').fontSize(14).fontColor($r('app.color.danger'))
+          Text('录入内容已变更。下方仍是上次保存的安排，请重新预览。').fontSize(14)
+            .fontColor($r('app.color.warning')).width('100%').padding(Ui.gap)
+            .backgroundColor($r('app.color.warning_surface')).borderRadius(Ui.controlRadius)
         }
+        this.planResults({ plan: this.snapshot.plan, canLock: true })
       } else {
-        this.empty('本周还没有计划', '录入待办与可学习时间后，点击「生成预览」。')
+        this.empty('本周还没有计划', '可在空闲时段手动安排，也可以为待办生成周计划。')
       }
     }.width('100%')
   }
@@ -1461,7 +1657,7 @@ struct Index {
             Text(`${rangeLabel(item.start, item.end)} · ${lockReasonLabel(item.reason)}`)
               .fontSize(13).fontColor($r('app.color.ink'))
           }.width('100%').padding(12).alignItems(HorizontalAlign.Start)
-          .backgroundColor($r('app.color.warning_surface')).borderRadius(10)
+          .backgroundColor($r('app.color.warning_surface')).borderRadius(Ui.controlRadius)
         }, (item: PlanLockWarning): string => `${item.taskId}/${item.start}/${item.end}/${item.reason}`)
         ForEach(this.previewChanges, (change: PlanTimeChange) => {
           Column({ space: 4 }) {
@@ -1479,44 +1675,68 @@ struct Index {
   @Builder
   private planResults($$: PlanView) {
     Column({ space: 10 }) {
-      Text($$.heading).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      Text(`已安排 ${$$.plan.scheduled.length} 个时段`).fontSize(15).fontColor($r('app.color.accent'))
-      if ($$.plan.scheduled.length === 0) {
-        Text('本周没有已安排任务。').fontSize(14).fontColor($r('app.color.muted'))
+      Row({ space: 8 }) {
+        Text('已安排').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        Text($$.plan.scheduled.length + ' 个时段').fontSize(Ui.caption).fontColor($r('app.color.success'))
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 }).backgroundColor($r('app.color.scheduled_surface'))
+          .borderRadius(10)
       }
       ForEach($$.plan.scheduled, (item: ScheduledTask) => {
         Row({ space: 8 }) {
           Column({ space: 4 }) {
             Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-            Text(`${rangeLabel(item.start, item.end)} · ${item.durationMinutes} 分钟`)
+            Text(this.dayLabel(item.start) + '  ' + formatTime(item.start) + '–' +
+              (formatDate(item.start) === formatDate(item.end) ? '' : this.dayLabel(item.end) + ' ') + formatTime(item.end))
               .fontSize(14).fontColor($r('app.color.muted'))
-            if (item.locked === true) {
-              Text('已锁定').fontSize(13).fontColor($r('app.color.accent'))
+            Row({ space: 4 }) {
+              if (item.locked === true) {
+                Image($r('app.media.ui_lock')).width(15).height(15).fillColor($r('app.color.accent')).accessibilityLevel('no')
+                Text('已锁定 ·').fontSize(Ui.caption).fontColor($r('app.color.accent'))
+              }
+              Text(item.durationMinutes + ' 分钟').fontSize(Ui.caption).fontColor($r('app.color.muted'))
             }
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           if ($$.canLock && this.canLockPlanItem(item)) {
-            Button(item.locked === true ? '解锁' : '锁定', { type: ButtonType.Normal })
-              .constraintSize({ minHeight: 44 }).padding({ left: 10, right: 10 }).fontSize(14)
-              .borderRadius(8).backgroundColor($r('app.color.field')).fontColor($r('app.color.ink'))
-              .accessibilityText((item.locked === true ? '解锁' : '锁定') + item.name + rangeLabel(item.start, item.end))
-              .enabled(!this.busy).onClick((): void => { this.togglePlanLock(item); })
+            Column() {
+              ActionButton({ label: item.locked === true ? '解锁' : '锁定',
+                hint: (item.locked === true ? '解锁' : '锁定') + item.name + rangeLabel(item.start, item.end),
+                locked: this.busy, onTap: (): void => { this.togglePlanLock(item); } })
+              if (item.end * MINUTE_MS > this.nowMs) {
+                ActionButton({ label: '移出', danger: true, hint: '移出' + item.name + '的时段',
+                  locked: this.busy, onTap: (): void => this.askRemoveAllocation(item) })
+              }
+            }
           }
         }.width('100%').padding(12).alignItems(VerticalAlign.Center)
-        .backgroundColor($r('app.color.scheduled_surface')).borderRadius(10)
+          .backgroundColor(item.locked === true ? $r('app.color.accent_soft') : $r('app.color.field'))
+          .borderRadius(Ui.controlRadius)
       }, (item: ScheduledTask): string => `${item.taskId}/${item.name}/${item.start}/${item.end}/${item.locked}`)
-      Text(`排程风险 · ${$$.plan.unscheduled.length} 项未排完`).fontSize(15).fontColor($r('app.color.danger'))
-      if ($$.plan.unscheduled.length === 0) {
-        Text('没有待处理的排程问题。').fontSize(14).fontColor($r('app.color.muted'))
+      Divider().color($r('app.color.line')).margin({ top: 4, bottom: 4 })
+      Row({ space: 8 }) {
+        Text('未安排').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        Text(($$.plan.unscheduled.length + ($$.canLock ? this.pendingInPlan($$.plan).length : 0)) + ' 项').fontSize(Ui.caption)
+          .fontColor(($$.plan.unscheduled.length > 0 || ($$.canLock && this.pendingInPlan($$.plan).length > 0)) ? $r('app.color.warning') : $r('app.color.muted'))
+          .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+          .backgroundColor(($$.plan.unscheduled.length > 0 || ($$.canLock && this.pendingInPlan($$.plan).length > 0)) ? $r('app.color.warning_surface') : $r('app.color.field'))
+          .borderRadius(10)
       }
       ForEach($$.plan.unscheduled, (item: UnscheduledTask) => {
         Column({ space: 4 }) {
           Text(`${item.name} · ${item.durationMinutes} 分钟未安排`)
             .fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           Text(unscheduledReasonLabel(item.reason))
-            .fontSize(14).fontColor($r('app.color.danger'))
+            .fontSize(14).fontColor($r('app.color.warning'))
         }.width('100%').padding(12).alignItems(HorizontalAlign.Start)
-        .backgroundColor($r('app.color.warning_surface')).borderRadius(10)
+        .backgroundColor($r('app.color.warning_surface')).borderRadius(Ui.controlRadius)
       }, (item: UnscheduledTask): string => `${item.taskId}/${item.name}/${item.durationMinutes}/${item.reason}`)
+      if ($$.canLock) {
+        ForEach(this.pendingInPlan($$.plan), (option: ManualTaskOption) => {
+          Row({ space: 8 }) {
+            Text(option.task.name).fontSize(Ui.body).fontColor($r('app.color.ink')).layoutWeight(1)
+            Text(option.minutes + ' 分钟待安排').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+          }.width('100%').padding(12).backgroundColor($r('app.color.field')).borderRadius(Ui.controlRadius)
+        }, (option: ManualTaskOption): string => option.task.id + '/' + option.minutes + '/' + option.task.name)
+      }
     }.alignItems(HorizontalAlign.Start).cardSurface()
   }
 
@@ -1525,16 +1745,16 @@ struct Index {
       Column() {
         this.header()
         Scroll(this.scroller) {
-          Column({ space: 12 }) {
+          Column({ space: Ui.gap }) {
             if (this.notice !== '') {
               Text(this.notice).fontSize(14)
                 .fontColor(this.noticeError ? $r('app.color.danger') : $r('app.color.ink'))
                 .width('100%').padding(12).borderRadius(10)
-                .backgroundColor(this.noticeError ? $r('app.color.warning_surface') : $r('app.color.scheduled_surface'))
+                .backgroundColor(this.noticeError ? $r('app.color.danger_surface') : $r('app.color.scheduled_surface'))
             }
             if (!this.ready) {
               if (!this.busy) {
-                ChoiceButton({ label: '重新加载', selected: true, onTap: (): void => { this.initialize(); } })
+                ChoiceButton({ label: '重新加载', primary: true, onTap: (): void => { this.initialize(); } })
               }
             } else if (this.page === Page.Today) {
               TodayView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
@@ -1545,37 +1765,40 @@ struct Index {
                 onNewTask: (): void => { this.navigate(Page.Tasks); this.newRecord(); },
                 onOpenFocus: (): void => this.navigate(Page.Focus), onReview: (): void => this.navigate(Page.Review),
                 onPlan: (): void => this.openWeek(), onTask: (id: number): void => this.openTask(id),
-                onStart: (id: number): void => this.startFocus(id) })
+                onSelectFocus: (id: number): void => this.prepareFocus(id) })
             } else if (this.page === Page.Tasks) {
               this.tasksPage()
             } else if (this.page === Page.Week) {
               this.planPage()
             } else if (this.page === Page.Focus) {
               FocusView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
+                selectedTaskId: this.focusTaskId, settings: this.focusSettings,
+                onNewTask: (): void => { this.navigate(Page.Tasks); this.newRecord(); },
+                onSelectTask: (id: number): void => this.prepareFocus(id),
+                onChangeTimer: (settings: FocusTimerSettings): void => { this.changeFocusTimer(settings); },
+                onNextRound: (id: number): void => { this.updateData('开始下一轮', (r: PlannerRepository): Promise<void> =>
+                  r.startNextPomodoro(id, Date.now()), ''); },
                 onStart: (id: number): void => this.startFocus(id),
-                onPause: (id: number): void => { this.updateData((r: PlannerRepository): Promise<void> =>
+                onPause: (id: number): void => { this.updateData('暂停专注', (r: PlannerRepository): Promise<void> =>
                   r.pauseFocus(id, Date.now()), ''); },
-                onResume: (id: number): void => { this.updateData((r: PlannerRepository): Promise<void> =>
+                onResume: (id: number): void => { this.updateData('继续专注', (r: PlannerRepository): Promise<void> =>
                   r.resumeFocus(id, Date.now()), ''); },
-                onFinish: (id: number, remaining: number): void => {
-                  const focus = this.snapshot.activeFocus;
-                  const reminderTaskId = remaining === 0 && focus?.id === id ? focus.taskId : 0;
-                  this.updateData((r: PlannerRepository): Promise<void> => r.finishFocus(id, Date.now(), remaining),
-                    remaining === 0 ? '专注已记录，任务已完成。' : '专注和剩余耗时已保存。', reminderTaskId);
-                } })
+                onClear: (id: number): void => this.clearFocus(id) })
             } else {
               ReviewView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
                 onTask: (id: number): void => this.openTask(id),
                 onSaveGoal: (minutes: number): void => {
-                  this.updateData((r: PlannerRepository): Promise<void> => r.saveWeeklyGoal(minutes),
+                  this.updateData('保存学习目标', (r: PlannerRepository): Promise<void> => r.saveWeeklyGoal(minutes),
                     '每周学习目标已保存。');
                 } })
             }
-          }.width('100%').constraintSize({ maxWidth: 980 }).padding(16)
+          }.width('100%').constraintSize({ maxWidth: Ui.contentWidth })
+            .padding({ left: Ui.pad, right: Ui.pad, top: Ui.gap, bottom: 28 })
         }.width('100%').layoutWeight(1).align(Alignment.Top)
+          .onAreaChange((_old: Area, area: Area): void => { this.viewportHeight = Number(area.height); })
       }.height('100%').width('100%').backgroundColor($r('app.color.canvas'))
-        .bindSheet($$this.taskSheetOpen, this.taskSheet(), {
-          height: SheetSize.LARGE, showClose: false, dragBar: false,
+        .bindSheet($$this.manualOpen, this.manualSheet(), {
+          height: 312, showClose: false, dragBar: false, backgroundColor: $r('app.color.surface'),
           onWillDismiss: (action: DismissSheetAction): void => { if (!this.busy) { action.dismiss(); } }
         })
         .enabled(!this.drawerOpen).accessibilityLevel(this.drawerOpen ? 'no-hide-descendants' : 'auto')
@@ -1587,8 +1810,10 @@ struct Index {
         this.drawer()
       }
     }.height('100%').width('100%')
-      .bindSheet($$this.courseSheetOpen, this.courseSheet(), {
-        height: SheetSize.LARGE, showClose: true, dragBar: false,
+      .bindSheet($$this.editorOpen, this.editorSheet(), {
+        height: this.kind === RecordKind.Availability ? 348 :
+          this.kind === RecordKind.Task && !this.taskScheduleExpanded ? 552 : SheetSize.LARGE,
+        showClose: false, dragBar: false, backgroundColor: $r('app.color.surface'),
         onWillDismiss: (action: DismissSheetAction): void => {
           if (!this.busy) {
             action.dismiss();

@@ -41,12 +41,19 @@ export interface Task {
 }
 
 // Calendar and plan fields use Unix minutes. Focus and completion timestamps use Unix milliseconds.
-export interface ActiveFocus {
+export interface FocusTimerSettings {
+  pomodoroMode: boolean;
+  pomodoroMinutes: number;
+}
+
+export interface ActiveFocus extends FocusTimerSettings {
   id: number;
   taskId: number;
   startedAt: number;
   paused: boolean;
   initialRemaining: number;
+  roundBaseMs: number;
+  roundIndex: number;
 }
 
 export interface FocusSegment {

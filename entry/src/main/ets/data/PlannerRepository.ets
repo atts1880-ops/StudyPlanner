@@ -1,8 +1,9 @@
 import type { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 import { WEEK_MINUTES } from '../logic/BeijingTime';
+import { DEFAULT_POMODORO_MINUTES, POMODORO_PRESETS, pomodoroProgress } from '../logic/Workbench';
 import { RecordKind, TaskCategory } from '../model/PlannerModels';
-import type { ActiveFocus, Availability, Course, FocusSegment, PlanResult, PlannerSnapshot, Priority, ScheduledTask, Task,
+import type { ActiveFocus, Availability, Course, FocusSegment, FocusTimerSettings, PlanResult, PlannerSnapshot, Priority, ScheduledTask, Task,
   TimeRange, UnscheduledReason, UnscheduledTask } from '../model/PlannerModels';
 
 const CREATE_PLAN_ITEMS = `CREATE TABLE IF NOT EXISTS plan_items (
@@ -63,6 +64,14 @@ const TASK_COLUMNS: string[] = [
   'allow_split INTEGER NOT NULL DEFAULT 0 CHECK (allow_split IN (0, 1))'
 ];
 
+const FOCUS_COLUMNS: string[] = [
+  'pomodoro_mode INTEGER NOT NULL DEFAULT 1 CHECK (pomodoro_mode IN (0, 1))',
+  'pomodoro_minutes INTEGER NOT NULL DEFAULT ' + DEFAULT_POMODORO_MINUTES +
+    ' CHECK (pomodoro_minutes BETWEEN 1 AND 1440)',
+  'round_base_ms INTEGER NOT NULL DEFAULT 0 CHECK (round_base_ms >= 0)',
+  'round_index INTEGER NOT NULL DEFAULT 1 CHECK (round_index >= 1)'
+];
+
 const BUMP_REVISION = 'UPDATE planner_state SET input_revision = input_revision + 1 WHERE id = 1';
 const INSERT_COURSE = `INSERT INTO courses (name, location, start_minute, end_minute, teacher, color_index)
   VALUES (?, ?, ?, ?, ?, ?)`;
@@ -85,6 +94,8 @@ export interface CourseRepeatResult {
   skipped: number;
 }
 
+export class PlannerStateError extends Error {}
+
 export class PlannerRepository {
   // ArkData's beginTransaction/commit operate on the store. Keep async readers and writers
   // on this process in order, including repeated actions and a reopened repository.
@@ -102,35 +113,44 @@ export class PlannerRepository {
     });
     const repository = new PlannerRepository(store);
     await repository.transaction(async (): Promise<void> => {
+      // ArkData can read PRAGMA metadata through another connection. Inspect the
+      // committed schema first, before any CREATE/ALTER in this transaction.
+      const courseColumns = await repository.readRows<string>('PRAGMA table_info(courses)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      const columns = await repository.readRows<string>('PRAGMA table_info(tasks)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      const stateColumns = await repository.readRows<string>('PRAGMA table_info(planner_state)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      const planColumns = await repository.readRows<string>('PRAGMA table_info(plan_items)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
+      const focusColumns = await repository.readRows<string>('PRAGMA table_info(focus_sessions)',
+        (row: relationalStore.ResultSet): string => row.getString(1));
       for (const sql of SCHEMA) {
         await store.executeSql(sql);
       }
-      const courseColumns = await repository.readRows<string>('PRAGMA table_info(courses)',
-        (row: relationalStore.ResultSet): string => row.getString(1));
       for (const definition of COURSE_COLUMNS) {
         if (!courseColumns.includes(definition.split(' ')[0])) {
           await store.executeSql('ALTER TABLE courses ADD COLUMN ' + definition);
         }
       }
-      const columns = await repository.readRows<string>('PRAGMA table_info(tasks)',
-        (row: relationalStore.ResultSet): string => row.getString(1));
       for (const definition of TASK_COLUMNS) {
         if (!columns.includes(definition.split(' ')[0])) {
           await store.executeSql('ALTER TABLE tasks ADD COLUMN ' + definition);
         }
       }
-      const stateColumns = await repository.readRows<string>('PRAGMA table_info(planner_state)',
-        (row: relationalStore.ResultSet): string => row.getString(1));
+      for (const definition of FOCUS_COLUMNS) {
+        if (!focusColumns.includes(definition.split(' ')[0])) {
+          await store.executeSql('ALTER TABLE focus_sessions ADD COLUMN ' + definition);
+        }
+      }
       if (!stateColumns.includes('weekly_goal_minutes')) {
         await store.executeSql(
           'ALTER TABLE planner_state ADD COLUMN weekly_goal_minutes INTEGER NOT NULL DEFAULT 300 CHECK (weekly_goal_minutes BETWEEN 30 AND 10080)');
       }
-      if (!stateColumns.includes('plan_generation')) {
+      if (stateColumns.length > 0 && !stateColumns.includes('plan_generation')) {
         await store.executeSql('ALTER TABLE planner_state ADD COLUMN plan_generation INTEGER NOT NULL DEFAULT 0');
       }
-      const planColumns = await repository.readRows<string>('PRAGMA table_info(plan_items)',
-        (row: relationalStore.ResultSet): string => row.getString(1));
-      if (!planColumns.includes('locked')) {
+      if (planColumns.length > 0 && !planColumns.includes('locked')) {
         await store.executeSql('ALTER TABLE plan_items RENAME TO plan_items_legacy');
         await store.executeSql(CREATE_PLAN_ITEMS);
         await store.executeSql(`INSERT INTO plan_items (task_id, name, duration, row_order, start_minute, end_minute, reason)
@@ -375,7 +395,8 @@ export class PlannerRepository {
     });
   }
 
-  async savePlan(plan: PlanResult, expectedRevision: number, expectedPlanGeneration?: number): Promise<boolean> {
+  async savePlan(plan: PlanResult, expectedRevision: number, expectedPlanGeneration?: number,
+    reviewsWholePlan: boolean = true): Promise<boolean> {
     return this.transaction<boolean>(async (): Promise<boolean> => {
       const state = await this.readState();
       if (state.inputRevision !== expectedRevision ||
@@ -397,7 +418,7 @@ export class PlannerRepository {
       }
       await this.store.executeSql(`UPDATE planner_state SET plan_week = ?, plan_revision = ?,
         plan_generation = plan_generation + 1 WHERE id = 1`,
-        [plan.weekStart, expectedRevision]);
+        [plan.weekStart, !reviewsWholePlan && state.weekStart === plan.weekStart ? state.planRevision : expectedRevision]);
       return true;
     });
   }
@@ -437,23 +458,26 @@ export class PlannerRepository {
     });
   }
 
-  async startFocus(taskId: number, nowMs: number): Promise<void> {
+  async startFocus(taskId: number, nowMs: number,
+    settings: FocusTimerSettings = { pomodoroMode: true, pomodoroMinutes: DEFAULT_POMODORO_MINUTES }): Promise<void> {
+    this.validateFocusTimer(settings);
     await this.transaction(async (): Promise<void> => {
       const active = await this.readActive();
       if (active !== null) {
         if (active.taskId === taskId) {
           return;
         }
-        throw new Error('请先结束当前专注，再切换任务。');
+        throw new PlannerStateError('请先结束当前专注，再切换任务。');
       }
       const remaining = await this.readRows<number>(
         'SELECT COALESCE(remaining_minutes, duration) FROM tasks WHERE id = ? AND archived = 0 AND completed_at IS NULL',
         (row: relationalStore.ResultSet): number => row.getLong(0), [taskId]);
       if (remaining.length === 0) {
-        throw new Error('请选择一项待完成的任务。');
+        throw new PlannerStateError('请选择一项待完成的任务。');
       }
-      await this.store.executeSql(`INSERT INTO focus_sessions (task_id, started_at, initial_remaining, active_slot)
-        VALUES (?, ?, ?, 1)`, [taskId, nowMs, remaining[0]]);
+      await this.store.executeSql(`INSERT INTO focus_sessions (task_id, started_at, initial_remaining, active_slot,
+        pomodoro_mode, pomodoro_minutes) VALUES (?, ?, ?, 1, ?, ?)`,
+        [taskId, nowMs, remaining[0], settings.pomodoroMode ? 1 : 0, settings.pomodoroMinutes]);
       await this.store.executeSql(`INSERT INTO focus_segments (session_id, start_ms)
         SELECT id, ? FROM focus_sessions WHERE active_slot = 1`, [nowMs]);
     });
@@ -472,15 +496,64 @@ export class PlannerRepository {
     await this.transaction(async (): Promise<void> => {
       const active = await this.requireActive(sessionId);
       if (active.paused) {
-        await this.store.executeSql(`INSERT INTO focus_segments (session_id, start_ms)
-          SELECT ?, MAX(?, COALESCE(MAX(end_ms), ?)) FROM focus_segments WHERE session_id = ?`,
-          [sessionId, nowMs, nowMs, sessionId]);
+        await this.openFocusSegment(sessionId, nowMs);
       }
     });
   }
 
-  async finishFocus(sessionId: number, nowMs: number, remainingMinutes: number): Promise<void> {
-    if (!Number.isInteger(remainingMinutes) || remainingMinutes < 0 || remainingMinutes > 1440) {
+  async changeFocusTimer(sessionId: number, settings: FocusTimerSettings, nowMs: number): Promise<void> {
+    this.validateFocusTimer(settings);
+    await this.transaction(async (): Promise<void> => {
+      const active = await this.requireActive(sessionId);
+      if (!active.paused) {
+        throw new PlannerStateError('请先暂停专注，再切换时长或模式。');
+      }
+      if (active.pomodoroMode === settings.pomodoroMode && active.pomodoroMinutes === settings.pomodoroMinutes) {
+        return;
+      }
+      const elapsed = await this.readFocusElapsed(sessionId, nowMs);
+      await this.store.executeSql('UPDATE focus_sessions SET pomodoro_mode = ?, pomodoro_minutes = ?, round_base_ms = ? WHERE id = ?',
+        [settings.pomodoroMode ? 1 : 0, settings.pomodoroMinutes, elapsed, sessionId]);
+    });
+  }
+
+  async startNextPomodoro(sessionId: number, nowMs: number): Promise<void> {
+    await this.transaction(async (): Promise<void> => {
+      const active = await this.requireActive(sessionId);
+      const elapsed = await this.readFocusElapsed(sessionId, nowMs);
+      if (!active.pomodoroMode || !pomodoroProgress(elapsed, active.pomodoroMinutes, active.roundBaseMs).completed) {
+        throw new PlannerStateError('请先完成当前这一轮番茄钟。');
+      }
+      await this.store.executeSql('UPDATE focus_sessions SET round_base_ms = ?, round_index = round_index + 1 WHERE id = ?',
+        [elapsed, sessionId]);
+      if (active.paused) {
+        await this.openFocusSegment(sessionId, nowMs);
+      }
+    });
+  }
+
+  private validateFocusTimer(settings: FocusTimerSettings): void {
+    if (!POMODORO_PRESETS.includes(settings.pomodoroMinutes)) {
+      throw new PlannerStateError('请选择 15、25 或 45 分钟。');
+    }
+  }
+
+  private async readFocusElapsed(sessionId: number, nowMs: number): Promise<number> {
+    const rows = await this.readRows<number>(
+      'SELECT COALESCE(SUM(MAX(0, COALESCE(end_ms, ?) - start_ms)), 0) FROM focus_segments WHERE session_id = ?',
+      (row: relationalStore.ResultSet): number => row.getLong(0), [nowMs, sessionId]);
+    return rows[0];
+  }
+
+  private async openFocusSegment(sessionId: number, nowMs: number): Promise<void> {
+    await this.store.executeSql(`INSERT INTO focus_segments (session_id, start_ms)
+      SELECT ?, MAX(?, COALESCE(MAX(end_ms), ?)) FROM focus_segments WHERE session_id = ?`,
+      [sessionId, nowMs, nowMs, sessionId]);
+  }
+
+  async finishFocus(sessionId: number, nowMs: number, remainingMinutes?: number): Promise<void> {
+    if (remainingMinutes !== undefined &&
+      (!Number.isInteger(remainingMinutes) || remainingMinutes < 0 || remainingMinutes > 1440)) {
       throw new Error('剩余耗时必须是 0～1440 的整数。');
     }
     await this.transaction(async (): Promise<void> => {
@@ -492,15 +565,17 @@ export class PlannerRepository {
         if (finished.length > 0) {
           return;
         }
-        throw new Error('本次专注记录不存在。');
+        throw new PlannerStateError('本次专注记录不存在。');
       }
       await this.closeSegment(sessionId, nowMs);
       await this.store.executeSql('UPDATE focus_sessions SET active_slot = NULL, finished_at = ? WHERE id = ?',
         [nowMs, sessionId]);
-      await this.store.executeSql('UPDATE tasks SET remaining_minutes = ?, completed_at = ? WHERE id = ?',
-        [remainingMinutes, remainingMinutes === 0 ? nowMs : null, active.taskId]);
-      if (remainingMinutes !== active.initialRemaining) {
-        await this.store.executeSql(BUMP_REVISION);
+      if (remainingMinutes !== undefined) {
+        await this.store.executeSql('UPDATE tasks SET remaining_minutes = ?, completed_at = ? WHERE id = ?',
+          [remainingMinutes, remainingMinutes === 0 ? nowMs : null, active.taskId]);
+        if (remainingMinutes !== active.initialRemaining) {
+          await this.store.executeSql(BUMP_REVISION);
+        }
       }
     });
   }
@@ -513,11 +588,14 @@ export class PlannerRepository {
   private async readActive(): Promise<ActiveFocus | null> {
     const rows = await this.readRows<ActiveFocus>(
       `SELECT f.id, f.task_id, f.started_at, f.initial_remaining,
-        NOT EXISTS (SELECT 1 FROM focus_segments s WHERE s.session_id = f.id AND s.end_ms IS NULL)
+        NOT EXISTS (SELECT 1 FROM focus_segments s WHERE s.session_id = f.id AND s.end_ms IS NULL),
+        f.pomodoro_mode, f.pomodoro_minutes, f.round_base_ms, f.round_index
         FROM focus_sessions f WHERE f.active_slot = 1`,
       (row: relationalStore.ResultSet): ActiveFocus => ({
         id: row.getLong(0), taskId: row.getLong(1), startedAt: row.getLong(2),
-        initialRemaining: row.getLong(3), paused: row.getLong(4) !== 0
+        initialRemaining: row.getLong(3), paused: row.getLong(4) !== 0,
+        pomodoroMode: row.getLong(5) !== 0, pomodoroMinutes: row.getLong(6),
+        roundBaseMs: row.getLong(7), roundIndex: row.getLong(8)
       }));
     return rows.length === 0 ? null : rows[0];
   }
@@ -525,7 +603,7 @@ export class PlannerRepository {
   private async requireActive(sessionId: number): Promise<ActiveFocus> {
     const active = await this.readActive();
     if (active === null || active.id !== sessionId) {
-      throw new Error('本次专注已结束。');
+      throw new PlannerStateError('本次专注已结束。');
     }
     return active;
   }
@@ -533,12 +611,12 @@ export class PlannerRepository {
   private async guardTask(taskId: number): Promise<boolean> {
     const active = await this.readActive();
     if (active !== null && active.taskId === taskId) {
-      throw new Error('请先结束该任务的专注，再修改任务。');
+      throw new PlannerStateError('请先结束该任务的专注，再修改任务。');
     }
     const rows = await this.readRows<number>('SELECT completed_at IS NOT NULL FROM tasks WHERE id = ? AND archived = 0',
       (row: relationalStore.ResultSet): number => row.getLong(0), [taskId]);
     if (rows.length === 0) {
-      throw new Error('任务已删除。');
+      throw new PlannerStateError('任务已删除。');
     }
     return rows[0] !== 0;
   }

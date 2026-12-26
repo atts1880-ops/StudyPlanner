@@ -267,6 +267,7 @@ export function suggestedRemaining(initialMinutes: number, elapsedMs: number): n
   return Math.max(0, initialMinutes - Math.floor(Math.max(0, elapsedMs) / MINUTE_MS));
 }
 
+export const DEFAULT_POMODORO_MINUTES: number = 25;
 export const POMODORO_PRESETS: number[] = [15, 25, 45];
 
 export interface PomodoroProgress {

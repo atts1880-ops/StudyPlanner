@@ -2,7 +2,7 @@
   "color": [
     {
       "name": "canvas",
-      "value": "#F5F8FB"
+      "value": "#F2F5FA"
     },
     {
       "name": "surface",
@@ -10,23 +10,23 @@
     },
     {
       "name": "field",
-      "value": "#EDF3F8"
+      "value": "#EDF2F8"
     },
     {
       "name": "line",
-      "value": "#DEE7EE"
+      "value": "#DCE5EE"
     },
     {
       "name": "ink",
-      "value": "#1D3041"
+      "value": "#1B2E44"
     },
     {
       "name": "muted",
-      "value": "#566B7C"
+      "value": "#50657D"
     },
     {
       "name": "header",
-      "value": "#103B62"
+      "value": "#203E62"
     },
     {
       "name": "header_ink",
@@ -34,11 +34,11 @@
     },
     {
       "name": "header_hint",
-      "value": "#D3E2F7"
+      "value": "#E0EBFA"
     },
     {
       "name": "accent",
-      "value": "#245985"
+      "value": "#335F91"
     },
     {
       "name": "on_accent",
@@ -46,19 +46,19 @@
     },
     {
       "name": "scheduled_surface",
-      "value": "#EAF5F1"
+      "value": "#E4F4EF"
     },
     {
       "name": "warning_surface",
-      "value": "#FFF3EB"
+      "value": "#FFF1DC"
     },
     {
       "name": "danger",
-      "value": "#963B29"
+      "value": "#A53836"
     },
     {
       "name": "hero_end",
-      "value": "#24598B"
+      "value": "#3B6389"
     },
     {
       "name": "course_0",
@@ -94,75 +94,75 @@
     },
     {
       "name": "sidebar_surface",
-      "value": "#103B62"
+      "value": "#203E62"
     },
     {
       "name": "sidebar_ink",
-      "value": "#FFFFFF"
+      "value": "#F2F7FF"
     },
     {
       "name": "sidebar_muted",
-      "value": "#D3E2F7"
+      "value": "#C1D3E8"
     },
     {
       "name": "sidebar_selected",
-      "value": "#24598B"
+      "value": "#3B6087"
     },
     {
       "name": "sidebar_accent",
-      "value": "#ADCFFF"
+      "value": "#FFFFFF"
     },
     {
       "name": "sidebar_line",
-      "value": "#486D91"
+      "value": "#496889"
     },
     {
       "name": "drawer_scrim",
-      "value": "#66000000"
+      "value": "#63121E31"
     },
     {
       "name": "task_accent_0",
-      "value": "#3478B8"
+      "value": "#3067A0"
     },
     {
       "name": "task_accent_1",
-      "value": "#267B6B"
+      "value": "#246F60"
     },
     {
       "name": "task_accent_2",
-      "value": "#95630E"
+      "value": "#885B15"
     },
     {
       "name": "task_accent_3",
-      "value": "#B45143"
+      "value": "#A6463E"
     },
     {
       "name": "task_accent_4",
-      "value": "#8054AC"
+      "value": "#7753A3"
     },
     {
       "name": "task_accent_5",
-      "value": "#237D91"
+      "value": "#216B80"
     },
     {
       "name": "task_accent_6",
-      "value": "#AA487E"
+      "value": "#A04371"
     },
     {
       "name": "task_accent_7",
-      "value": "#467B5B"
+      "value": "#426E53"
     },
     {
       "name": "glass_surface",
-      "value": "#D8FFFFFF"
+      "value": "#EFFFFFFF"
     },
     {
       "name": "glass_border",
-      "value": "#C2D3E3"
+      "value": "#E1E8F1"
     },
     {
       "name": "tomato",
-      "value": "#C85A47"
+      "value": "#AE4936"
     },
     {
       "name": "tomato_soft",
@@ -170,7 +170,27 @@
     },
     {
       "name": "tomato_leaf",
-      "value": "#467B5B"
+      "value": "#426E53"
+    },
+    {
+      "name": "accent_soft",
+      "value": "#E0ECFB"
+    },
+    {
+      "name": "success",
+      "value": "#21695B"
+    },
+    {
+      "name": "danger_surface",
+      "value": "#FCECEB"
+    },
+    {
+      "name": "warning",
+      "value": "#865112"
+    },
+    {
+      "name": "shadow",
+      "value": "#0A193B60"
     }
   ]
 }
