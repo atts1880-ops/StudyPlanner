@@ -6,6 +6,7 @@ export interface TodaySummary {
   scheduled: ScheduledTask[];
   upcoming: Task[];
   unscheduled: Task[];
+  unscheduledMinutes: Map<number, number>;
   hasWeekPlan: boolean;
   stale: boolean;
 }
@@ -23,6 +24,7 @@ export const WEEKLY_GOAL_PRESETS: number[] = [180, 300, 480, 600];
 const WEEKDAY_SHORT: string[] = ['一', '二', '三', '四', '五', '六', '日'];
 
 export interface DailyStudyStat {
+  segments: FocusSegment[];
   date: number;
   label: string;
   totalMs: number;
@@ -45,6 +47,12 @@ export interface WeeklyAnalytics {
   onTimeRate: number;
 }
 
+export interface DailyFocus {
+  dayStart: number;
+  totalMs: number;
+  segments: FocusSegment[];
+}
+
 function byDeadline(left: Task, right: Task): number {
   return left.deadline - right.deadline || right.priority - left.priority || left.id - right.id;
 }
@@ -62,7 +70,7 @@ export function todaySummary(snapshot: PlannerSnapshot, nowMs: number): TodaySum
     scheduled: [],
     upcoming: pending.filter((task: Task): boolean =>
       task.deadline * MINUTE_MS > nowMs && task.deadline * MINUTE_MS <= nowMs + 2 * DAY_MINUTES * MINUTE_MS),
-    unscheduled: [], hasWeekPlan: false, stale: false
+    unscheduled: [], unscheduledMinutes: new Map<number, number>(), hasWeekPlan: false, stale: false
   };
   const plan = snapshot.plan;
   if (plan === null || plan.weekStart !== week) {
@@ -81,8 +89,15 @@ export function todaySummary(snapshot: PlannerSnapshot, nowMs: number): TodaySum
       summary.scheduled.push(item);
     }
   }
-  summary.scheduled.sort((a: ScheduledTask, b: ScheduledTask): number => a.start - b.start || a.taskId - b.taskId);
-  summary.unscheduled = pending.filter((task: Task): boolean => !scheduledIds.has(task.id));
+  summary.scheduled.sort((a: ScheduledTask, b: ScheduledTask): number =>
+    a.start - b.start || a.end - b.end || a.taskId - b.taskId);
+  for (const item of plan.unscheduled) {
+    if (pendingIds.has(item.taskId)) {
+      summary.unscheduledMinutes.set(item.taskId, item.durationMinutes);
+    }
+  }
+  summary.unscheduled = pending.filter((task: Task): boolean =>
+    !scheduledIds.has(task.id) || summary.unscheduledMinutes.has(task.id));
   return summary;
 }
 
@@ -170,20 +185,12 @@ export function weeklyAnalytics(snapshot: PlannerSnapshot, review: WeeklyReview,
   const today = currentWeek + Math.floor((nowMinute - currentWeek) / DAY_MINUTES) * DAY_MINUTES;
   const days: DailyStudyStat[] = [];
   let maxDayMs = 0;
-  for (let index = 0; index < 7; index++) {
-    const date = weekStart + index * DAY_MINUTES;
-    const dayStartMs = date * MINUTE_MS;
-    const dayEndMs = (date + DAY_MINUTES) * MINUTE_MS;
-    let totalMs = 0;
-    for (const segment of review.segments) {
-      const start = Math.max(dayStartMs, segment.startMs);
-      const end = Math.min(dayEndMs, segment.endMs ?? nowMs);
-      if (end > start) {
-        totalMs += end - start;
-      }
-    }
-    maxDayMs = Math.max(maxDayMs, totalMs);
-    days.push({ date: date, label: WEEKDAY_SHORT[index], totalMs: totalMs, isToday: date === today });
+  const trend = dailyFocusTrend(review, nowMs, weekStart);
+  for (let index = 0; index < trend.length; index++) {
+    const day = trend[index];
+    maxDayMs = Math.max(maxDayMs, day.totalMs);
+    days.push({ date: day.dayStart, label: WEEKDAY_SHORT[index], totalMs: day.totalMs,
+      isToday: day.dayStart === today, segments: day.segments });
   }
 
   const byTask = new Map<number, number>();
@@ -224,6 +231,26 @@ export function weeklyAnalytics(snapshot: PlannerSnapshot, review: WeeklyReview,
     dueTotal: dueTotal,
     onTimeRate: dueTotal > 0 ? onTimeCompleted / dueTotal : 0
   };
+}
+
+export function dailyFocusTrend(review: WeeklyReview, nowMs: number,
+  week: number = startOfBeijingWeek(Math.floor(nowMs / MINUTE_MS))): DailyFocus[] {
+  const days: DailyFocus[] = [];
+  for (let dayStart = week; dayStart < week + WEEK_MINUTES; dayStart += DAY_MINUTES) {
+    const day: DailyFocus = { dayStart, totalMs: 0, segments: [] };
+    const startMs = dayStart * MINUTE_MS;
+    const endMs = (dayStart + DAY_MINUTES) * MINUTE_MS;
+    for (const segment of review.segments) {
+      const start = Math.max(startMs, segment.startMs);
+      const end = Math.min(endMs, segment.endMs ?? nowMs);
+      if (end > start) {
+        day.totalMs += end - start;
+        day.segments.push({ sessionId: segment.sessionId, taskId: segment.taskId, startMs: start, endMs: end });
+      }
+    }
+    days.push(day);
+  }
+  return days;
 }
 
 export function focusElapsedMs(segments: FocusSegment[], sessionId: number, nowMs: number): number {

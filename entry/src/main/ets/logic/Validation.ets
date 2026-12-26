@@ -8,6 +8,14 @@ export interface RangeValidation {
   endError: string;
 }
 
+export interface TaskScheduleValidation {
+  deadline: number;
+  durationMinutes: number;
+  dateError: string;
+  timeError: string;
+  durationError: string;
+}
+
 export function validateRange(date: string, startText: string, endText: string): RangeValidation {
   const validDate = !Number.isNaN(parseBeijing(date, '00:00'));
   const start = parseBeijing(date, startText);
@@ -35,4 +43,17 @@ export function parseDuration(text: string): number {
   }
   const minutes = Number(value);
   return minutes >= 1 && minutes <= 1440 ? minutes : NaN;
+}
+
+export function validateTaskSchedule(date: string, time: string, durationText: string): TaskScheduleValidation {
+  const validDate = !Number.isNaN(parseBeijing(date, '00:00'));
+  const deadline = validDate ? parseBeijing(date, time) : NaN;
+  const durationMinutes = parseDuration(durationText);
+  return {
+    deadline: deadline,
+    durationMinutes: durationMinutes,
+    dateError: validDate ? '' : '请输入有效截止日期。',
+    timeError: validDate && Number.isNaN(deadline) ? '请输入截止时间，例如 21:00。' : '',
+    durationError: Number.isNaN(durationMinutes) ? '请输入 1～1440 的整数。' : ''
+  };
 }

@@ -1,5 +1,7 @@
 {
   "string": [
-    { "name": "module_desc", "value": "录入课程、待办和可学习时间，安排一周的学习计划。" }
+    { "name": "module_desc", "value": "录入课程、待办和可学习时间，安排一周的学习计划。" },
+    { "name": "calendar_read_reason", "value": "读取学程日历中的任务截止提醒。" },
+    { "name": "calendar_write_reason", "value": "在学程日历中设置、更新或删除任务截止提醒。" }
   ]
 }
