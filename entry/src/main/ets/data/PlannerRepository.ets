@@ -1,7 +1,7 @@
 import type { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 import { WEEK_MINUTES } from '../logic/BeijingTime';
-import { DEFAULT_POMODORO_MINUTES, POMODORO_PRESETS, pomodoroProgress } from '../logic/Workbench';
+import { DEFAULT_POMODORO_MINUTES, pomodoroProgress } from '../logic/Workbench';
 import { RecordKind, TaskCategory } from '../model/PlannerModels';
 import type { ActiveFocus, Availability, Course, FocusSegment, FocusTimerSettings, PlanResult, PlannerSnapshot, Priority, ScheduledTask, Task,
   TimeRange, UnscheduledReason, UnscheduledTask } from '../model/PlannerModels';
@@ -396,7 +396,7 @@ export class PlannerRepository {
   }
 
   async savePlan(plan: PlanResult, expectedRevision: number, expectedPlanGeneration?: number,
-    reviewsWholePlan: boolean = true): Promise<boolean> {
+    reviewsWholePlan: boolean = true, newTasks: Task[] = []): Promise<boolean> {
     return this.transaction<boolean>(async (): Promise<boolean> => {
       const state = await this.readState();
       if (state.inputRevision !== expectedRevision ||
@@ -404,21 +404,56 @@ export class PlannerRepository {
         return false;
       }
 
+      const idMap = new Map<number, number>();
+      for (const task of newTasks) {
+        if (task.name.trim() === '' || !Number.isInteger(task.durationMinutes) ||
+          task.durationMinutes < 1 || task.durationMinutes > 1440) {
+          throw new Error('新任务信息无效，无法保存。');
+        }
+        const remaining = task.remainingMinutes ?? task.durationMinutes;
+        if (!Number.isInteger(remaining) || remaining < 1 || remaining > 1440) {
+          throw new Error('新任务的剩余耗时至少为 1 分钟。');
+        }
+        const colorIndex = task.colorIndex ?? 0;
+        if (!Number.isInteger(colorIndex) || colorIndex < 0 || colorIndex > 7) {
+          throw new Error('请选择有效的卡片颜色。');
+        }
+        await this.store.executeSql(`INSERT INTO tasks (name, deadline, duration, priority, category, remaining_minutes,
+          color_index, allow_split) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [task.name.trim(), task.deadline, task.durationMinutes,
+          task.priority, task.category ?? TaskCategory.Unclassified, remaining, colorIndex, task.allowSplit ? 1 : 0]);
+        const inserted = await this.readRows<number>('SELECT MAX(id) FROM tasks',
+          (row: relationalStore.ResultSet): number => row.getLong(0));
+        if (inserted.length === 0 || inserted[0] <= 0) {
+          throw new Error('未能读取新任务编号。');
+        }
+        idMap.set(task.id, inserted[0]);
+      }
+
       await this.store.executeSql('DELETE FROM plan_items');
       let rowOrder = 0;
       const insert = `INSERT INTO plan_items
         (task_id, name, duration, row_order, start_minute, end_minute, reason, locked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
       for (const task of plan.scheduled) {
-        await this.store.executeSql(insert, [task.taskId, task.name, task.durationMinutes,
+        const taskId = idMap.get(task.taskId) ?? task.taskId;
+        if (taskId <= 0) {
+          throw new Error('排程中存在未保存的新任务。');
+        }
+        await this.store.executeSql(insert, [taskId, task.name, task.durationMinutes,
           rowOrder++, task.start, task.end, '', task.locked ? 1 : 0]);
       }
       for (const task of plan.unscheduled) {
-        await this.store.executeSql(insert, [task.taskId, task.name, task.durationMinutes,
+        const taskId = idMap.get(task.taskId) ?? task.taskId;
+        if (taskId <= 0) {
+          throw new Error('排程中存在未保存的新任务。');
+        }
+        await this.store.executeSql(insert, [taskId, task.name, task.durationMinutes,
           rowOrder++, null, null, task.reason, 0]);
       }
-      await this.store.executeSql(`UPDATE planner_state SET plan_week = ?, plan_revision = ?,
+      const nextRevision = newTasks.length > 0 ? expectedRevision + 1 : expectedRevision;
+      await this.store.executeSql(`UPDATE planner_state SET input_revision = ?, plan_week = ?, plan_revision = ?,
         plan_generation = plan_generation + 1 WHERE id = 1`,
-        [plan.weekStart, !reviewsWholePlan && state.weekStart === plan.weekStart ? state.planRevision : expectedRevision]);
+        [nextRevision, plan.weekStart,
+          !reviewsWholePlan && state.weekStart === plan.weekStart && newTasks.length === 0 ? state.planRevision : nextRevision]);
       return true;
     });
   }
@@ -533,8 +568,8 @@ export class PlannerRepository {
   }
 
   private validateFocusTimer(settings: FocusTimerSettings): void {
-    if (!POMODORO_PRESETS.includes(settings.pomodoroMinutes)) {
-      throw new PlannerStateError('请选择 15、25 或 45 分钟。');
+    if (!Number.isInteger(settings.pomodoroMinutes) || settings.pomodoroMinutes < 1 || settings.pomodoroMinutes > 1440) {
+      throw new PlannerStateError('专注时长需为 1～1440 的整数分钟。');
     }
   }
 

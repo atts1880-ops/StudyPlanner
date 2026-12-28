@@ -30,8 +30,47 @@ const calendarKitUrl = 'data:text/javascript,' + encodeURIComponent(`
     getCalendarManager: () => globalThis[Symbol.for('study-planner-test-calendar')].manager
   };
 `);
+const networkUrl = 'data:text/javascript,' + encodeURIComponent(`
+  export const http = {
+    RequestMethod: { POST: 'POST' }, HttpDataType: { STRING: 'string' },
+    createHttp: () => globalThis[Symbol.for('study-planner-test-http')]()
+  };
+`);
+const assetUrl = 'data:text/javascript,' + encodeURIComponent(`
+  const store = () => globalThis[Symbol.for('study-planner-test-asset')];
+  export const asset = {
+    Tag: { ALIAS: 1, SECRET: 2, RETURN_TYPE: 3, ACCESSIBILITY: 4, SYNC_TYPE: 5, CONFLICT_RESOLUTION: 6 },
+    ReturnType: { ALL: 0, ATTRIBUTES: 1 }, Accessibility: { DEVICE_UNLOCKED: 2 }, SyncType: { NEVER: 0 },
+    ConflictResolution: { OVERWRITE: 0 }, ErrorCode: { NOT_FOUND: 24000002 },
+    async add(data) {
+      if (store().fail) throw new Error('unavailable');
+      store().saved = structuredClone(data);
+    },
+    async query(selector) {
+      const saved = store().saved;
+      if (!saved || String(saved.get(1)) !== String(selector.get(1))) throw { code: asset.ErrorCode.NOT_FOUND };
+      const result = structuredClone(saved);
+      if (selector.get(3) === asset.ReturnType.ATTRIBUTES) result.delete(2);
+      return [result];
+    },
+    async remove(selector) {
+      if (!store().saved || String(store().saved.get(1)) !== String(selector.get(1))) throw { code: 24000002 };
+      store().saved = null;
+    }
+  };
+  export const util = {
+    TextEncoder: class { encodeInto(s) { return new TextEncoder().encode(s); } },
+    TextDecoder: { create: () => ({decodeToString: b => new TextDecoder().decode(b)}) }
+  };
+`);
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === '@kit.AssetStoreKit' || specifier === '@kit.ArkTS') {
+      return { url: assetUrl, shortCircuit: true };
+    }
+    if (specifier === '@kit.NetworkKit') {
+      return { url: networkUrl, shortCircuit: true };
+    }
     if (specifier === '@kit.ArkData') {
       return { url: arkDataUrl, shortCircuit: true };
     }
@@ -1423,4 +1462,402 @@ test('每周学习目标支持旧库平滑升级、持久化保存与非法值�
     equal(await reopened.savePlan(plan, initial.inputRevision, initial.planGeneration), false);
     equal(loaded.inputRevision, initial.inputRevision);
   });
+});
+
+test('千问验证兼容分段密钥，存储失败时保留旧密钥，三个功能共用已验证密钥', async () => {
+  const { QwenRequest } = await import('../entry/src/main/ets/data/QwenService.ets');
+  const { hasQwenKey, listQwenKeys, maskQwenKey, saveQwenKey, deleteQwenKey, selectQwenKey, readQwenKey } = await import('../entry/src/main/ets/data/QwenKeyStore.ets');
+  const storage = Symbol.for('study-planner-test-asset');
+  globalThis[storage] = {};
+  const network = Symbol.for('study-planner-test-http');
+  let status = 200;
+  let content = '{"ok":1}';
+  const calls = [];
+  let closed = 0;
+  globalThis[network] = () => ({
+    async request(url, options) {
+      calls.push({ url, auth: options.header.Authorization, body: JSON.parse(options.extraData) });
+      return { responseCode: status, result: JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content } }] }) };
+    },
+    destroy() { closed++; }
+  });
+  const client = new QwenRequest();
+  const key = 'sk-ws-test.part.sample-A_1';
+  try {
+    await rejects(client.verify('sk-bad key'), /请粘贴/);
+    equal(calls.length, 0);
+    await client.verify(key);
+    equal(calls[0].auth, 'Bearer ' + key);
+    equal(calls[0].body.max_tokens, 16);
+    equal(JSON.stringify(calls[0].body).includes(key), false);
+    equal(await hasQwenKey(), false);
+    equal((await listQwenKeys()).length, 0);
+    await saveQwenKey(' ' + key + ' ');
+    equal(await hasQwenKey(), true);
+    equal(maskQwenKey('sk-abcd'), '••••');
+    equal((await listQwenKeys())[0].label, 'sk-ws-••••-A_1');
+    equal(await readQwenKey(), key);
+    equal(globalThis[storage].saved.get(4), 2);
+    equal(globalThis[storage].saved.get(5), 0);
+    equal(globalThis[storage].saved.get(6), 0);
+    await rejects(saveQwenKey('wrong'), /请粘贴/);
+    globalThis[storage].fail = true;
+    await rejects(saveQwenKey('sk-test-other'), /密钥未保存/);
+    globalThis[storage].fail = false;
+    equal(await readQwenKey(), key);
+    equal(calls.length, 1);
+    status = 401;
+    await rejects(client.verify('sk-other'), /访问权限/);
+    status = 200;
+    content = '{"name":"数学作业","minutes":30}';
+    equal((await client.task('数学作业，半小时')).minutes, 30);
+    content = '明天继续复习';
+    equal(await client.review('{}'), content);
+    equal(calls[2].auth, 'Bearer ' + key);
+    equal(calls[3].auth, 'Bearer ' + key);
+    content = '{"slots":[]}';
+    equal(await client.schedule('{"preferences":"上午"}'), content);
+    equal(calls[4].auth, 'Bearer ' + key);
+    equal(calls[4].body.response_format.type, 'json_object');
+    equal(calls[4].body.messages[1].content, '{"preferences":"上午"}');
+    equal(closed, 5);
+    await saveQwenKey('sk-replacement');
+    equal((await listQwenKeys())[1].label, 'sk-••••ment');
+    await client.verify('');
+    equal(calls[5].auth, 'Bearer sk-replacement');
+    await saveQwenKey('sk-replacement');
+    let rows = await listQwenKeys();
+    equal(rows.length, 2);
+    equal(rows[1].selected, true);
+    equal(JSON.stringify(rows).includes(key), false);
+    await selectQwenKey(rows[0]);
+    equal(await readQwenKey(), key);
+    await rejects(deleteQwenKey(rows[0]), /已更新/);
+    rows = await listQwenKeys();
+    equal(rows[0].selected, true);
+    await deleteQwenKey(rows[0]);
+    equal(await readQwenKey(), 'sk-replacement');
+    await saveQwenKey('sk-next-key');
+    await deleteQwenKey((await listQwenKeys())[0]);
+    equal(await readQwenKey(), 'sk-next-key');
+    await deleteQwenKey((await listQwenKeys())[0]);
+    equal(await hasQwenKey(), false);
+    equal((await listQwenKeys()).length, 0);
+    await rejects(client.review('{}'), /AI 配置/);
+    equal(calls.length, 6);
+  } finally {
+    delete globalThis[storage];
+    delete globalThis[network];
+  }
+});
+
+const { buildPlanQuery, smartPreview } = await import('../entry/src/main/ets/logic/SmartPlan.ets');
+const proposal = (n, start, minutes = 60, day = 1) => ({ n, day, start, minutes });
+const reply = (...slots) => JSON.stringify({ slots });
+
+test('千问排程仅发送可排待办和已扣课空档，尊重建议并补齐遗漏任务', () => {
+  const snap = { ...blankSnapshot(), courses: [course], tasks: [
+    task(31, '报告', '21:00', 60), task(32, '英语', '21:00', 30),
+    task(33, '过期事项', '17:59', 20), { ...tasks[2], completedAt: now }
+  ] };
+  const query = buildPlanQuery(snap, week, now, '  报告放晚上八点 ');
+  const payload = JSON.parse(query.payload);
+  equal(payload.preferences, '报告放晚上八点');
+  deepStrictEqual(payload.free.slice(0, 2), ['1 18:00-19:00', '1 20:00-21:00']);
+  deepStrictEqual(query.ids, [31, 32]);
+  for (const hidden of ['软件工程', '301 教室', '过期事项', '程序设计作业']) {
+    equal(query.payload.includes(hidden), false);
+  }
+  const original = structuredClone(snap);
+  const result = smartPreview(snap, week, now, query, reply(proposal(1, '20:00'), proposal(99, '18:00')));
+  deepStrictEqual(result.plan.scheduled.map(x => [x.taskId, formatTime(x.start)]), [[32, '18:00'], [31, '20:00']]);
+  equal(result.plan.unscheduled[0].reason, UnscheduledReason.Overdue);
+  equal(result.summary.includes('采纳 1 项'), true);
+  deepStrictEqual(snap, original);
+});
+
+test('AI 不能越过截止时间、课程、作息、当前时间或伪造任务和时长', () => {
+  const snap = { ...blankSnapshot(), tasks: [tasks[0]], courses: [course] };
+  const query = buildPlanQuery(snap, week, now, '');
+  for (const slot of [proposal(1, '19:00'), proposal(1, '20:00'), proposal(1, '07:00'),
+    proposal(1, '17:59'), proposal(2, '18:30'), proposal(1, '18:30', 30), proposal(1, '18:30', 60, 8),
+    proposal(1, '18:30', -60), proposal(1, '24:00'), null]) {
+    const { plan, summary } = smartPreview(snap, week, now, query, reply(slot));
+    equal(summary.includes('本地预览'), true);
+    equal(plan.scheduled.length, 1);
+    equal(plan.scheduled[0].start, minute('18:00'));
+  }
+  throws(() => smartPreview(snap, week, now, query, 'bad'), /有效时段/);
+  throws(() => smartPreview(snap, week, now, query, '{"slots":{}}'), /有效时段/);
+  const delayed = smartPreview(snap, week, now + 1, query, reply(proposal(1, '18:00')));
+  equal(delayed.plan.scheduled.length, 0);
+  equal(delayed.plan.unscheduled[0].durationMinutes, 60);
+});
+
+test('AI 分段必须完整且互不重叠，已锁定的部分不重复分配', () => {
+  const locked = { taskId: 7, name: '复习', start: minute('18:00'), end: minute('18:30'),
+    durationMinutes: 30, locked: true };
+  const snap = { ...blankSnapshot(), tasks: [{ ...task(7, '复习', '21:00', 120), allowSplit: true, remainingMinutes: 90 }],
+    plan: { weekStart: week, scheduled: [locked], unscheduled: [] } };
+  const query = buildPlanQuery(snap, week, now, '');
+  equal(JSON.parse(query.payload).tasks[0].hours, 1);
+  const result = smartPreview(snap, week, now, query, reply(proposal(1, '20:00')));
+  deepStrictEqual(result.plan.scheduled.map(x => formatTime(x.start)), ['18:00', '20:00']);
+  deepStrictEqual(result.plan.scheduled[0], locked);
+  for (const invalidSlot of [proposal(1, '19:15'), proposal(1, '18:00'), proposal(1, '20:00', 30)]) {
+    const invalid = smartPreview(snap, week, now, query, reply(invalidSlot));
+    deepStrictEqual(invalid.plan.scheduled.map(x => formatTime(x.start)), ['18:00', '19:00']);
+  }
+});
+
+test('16:27 发起 AI 排程，模型返回零散分钟或不建议时只补排整点小时格', () => {
+  const at = minute('16:27') * MINUTE_MS;
+  const snap = { ...blankSnapshot(), tasks: [task(1, '1', '21:00', 60), task(2, '2', '21:00', 60),
+    task(3, '3', '21:00', 15)] };
+  const query = buildPlanQuery(snap, week, at, '');
+  const data = JSON.parse(query.payload);
+  deepStrictEqual(data.free.slice(0, 5), ['1 17:00-18:00', '1 18:00-19:00', '1 19:00-20:00',
+    '1 20:00-21:00', '2 08:00-09:00']);
+  deepStrictEqual(data.tasks.map(t => t.hours), [1, 1, 1]);
+  for (const response of [reply(), reply(proposal(1, '16:27'), proposal(2, '17:37'), proposal(3, '19:00', 15))]) {
+    const { plan } = smartPreview(snap, week, at, query, response);
+    deepStrictEqual(plan.scheduled.map(x => [formatTime(x.start), formatTime(x.end), x.durationMinutes]),
+      [['17:00', '18:00', 60], ['18:00', '19:00', 60], ['19:00', '20:00', 60]]);
+    equal(snap.tasks[2].durationMinutes, 15);
+  }
+  const delayed = smartPreview(snap, week, minute('17:00') * MINUTE_MS + 1, query, reply(proposal(1, '17:00')));
+  equal(delayed.plan.scheduled[0].start, minute('18:00'));
+  equal(delayed.plan.scheduled[2].end, minute('21:00'));
+});
+
+test('90 分钟任务预留两格，非分段必须连续，允许分段时可以跨过课程', () => {
+  const at = minute('16:00') * MINUTE_MS;
+  const snap = { ...blankSnapshot(), tasks: [task(1, '复习', '21:00', 90)],
+    courses: [{ ...course, start: minute('17:45'), end: minute('18:15') }] };
+  for (const split of [false, true]) {
+    snap.tasks[0].allowSplit = split;
+    const query = buildPlanQuery(snap, week, at, '');
+    equal(JSON.parse(query.payload).tasks[0].hours, 2);
+    for (const response of [reply(), reply(proposal(1, '16:00'), proposal(1, '19:00'))]) {
+      const { plan } = smartPreview(snap, week, at, query, response);
+      deepStrictEqual(plan.scheduled.map(x => formatTime(x.start)), split ? ['16:00', '19:00'] : ['19:00', '20:00']);
+      deepStrictEqual(plan.scheduled.map(x => x.durationMinutes), [60, 60]);
+    }
+    snap.tasks[0].deadline = minute('20:59');
+    const fail = smartPreview(snap, week, at, query, reply(proposal(1, '19:00'), proposal(1, '20:00')));
+    if (!split) {
+      equal(fail.plan.scheduled.length, 0);
+      equal(fail.plan.unscheduled[0].durationMinutes, 90);
+    }
+    snap.tasks[0].deadline = minute('21:00');
+  }
+});
+
+test('已锁定的整点小时能覆盖短任务，并保留长任务的连续性', () => {
+  const snap = { ...blankSnapshot(), tasks: [task(1, '阅读', '21:00', 15), task(2, '数学', '21:00', 90)],
+    plan: { weekStart: week, unscheduled: [], scheduled: [
+      {taskId: 1, name: '阅读', start: minute('18:00'), end: minute('19:00'), durationMinutes: 60, locked: true},
+      {taskId: 2, name: '数学', start: minute('20:00'), end: minute('21:00'), durationMinutes: 60, locked: true}
+    ] } };
+  const at = minute('16:27') * MINUTE_MS;
+  const query = buildPlanQuery(snap, week, at, '');
+  deepStrictEqual(query.ids, [2]);
+  const { plan } = smartPreview(snap, week, at, query, reply(proposal(1, '17:00')));
+  deepStrictEqual(plan.scheduled.map(x => [x.taskId, formatTime(x.start), !!x.locked]),
+    [[1, '18:00', true], [2, '19:00', false], [2, '20:00', true]]);
+  equal(plan.unscheduled.length, 0);
+});
+
+test('千问建议占用紧急任务的唯一空档时保留本地方案', () => {
+  const snap = { ...blankSnapshot(), tasks: [task(5, '紧急', '19:00', 60), task(6, '复习', '21:00', 60)] };
+  const query = buildPlanQuery(snap, week, now, '');
+  const result = smartPreview(snap, week, now, query, reply(proposal(2, '18:00')));
+  equal(result.summary.includes('改用本地'), true);
+  deepStrictEqual(result.plan.scheduled.map(x => x.taskId), [5, 6]);
+  equal(result.plan.unscheduled.length, 0);
+});
+
+test('空周或无可排任务不发请求，周次或版本变化后拒绝旧回复', () => {
+  throws(() => buildPlanQuery(blankSnapshot(), week, now, ''), /没有需要排程/);
+  const snap = { ...blankSnapshot(), tasks };
+  throws(() => buildPlanQuery(snap, week, now + 7 * 86400000, ''), /没有可用/);
+  const query = buildPlanQuery(snap, week, now, '');
+  for (const edit of [{ inputRevision: 2 }, { planGeneration: 2 }]) {
+    throws(() => smartPreview({ ...snap, ...edit }, week, now, query, reply()), /变更/);
+  }
+  throws(() => smartPreview(snap, week + 10080, now, query, reply()), /变更/);
+});
+
+test('AI 跨日排程只在确认后入库，重开仍可手动锁定', async () => {
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ ...task(0, '实验', '21:00', 60), deadline: minute('12:00', '2026-11-10') });
+    const snap = await repo.load();
+    const query = buildPlanQuery(snap, week, now, '周二上午');
+    const { plan } = smartPreview(snap, week, now, query, reply(proposal(1, '10:00', 60, 2)));
+    equal((await repo.load()).plan, null);
+    equal(await repo.savePlan(plan, query.revision, query.generation), true);
+    equal(await repo.savePlan(plan, query.revision, query.generation), false);
+    const reopened = await PlannerRepository.open({});
+    const row = (await reopened.load()).plan.scheduled[0];
+    equal(row.start, minute('10:00', '2026-11-10'));
+    equal(row.locked === true, false);
+    equal(await reopened.setPlanItemLocked(week, row.taskId, row.start, row.end, true, query.revision), true);
+  });
+});
+
+test('周课表合并课程和学习安排，重叠并排，半小时占用也不显示空闲', async () => {
+  const { timetableData } = await import('../entry/src/main/ets/logic/Timetable.ets');
+  const rows = [{...course, start: minute('10:15'), end: minute('12:00')}];
+  const study = [{taskId: 1, name: '阅读', start: minute('10:00'), end: minute('11:00'), durationMinutes: 60},
+    {taskId: 2, name: '复习', locked: true, start: minute('13:00'), end: minute('13:30'), durationMinutes: 30}];
+  const snap = {...blankSnapshot(), courses: rows, tasks, plan: {weekStart: week, scheduled: study, unscheduled: []}};
+  const before = structuredClone(snap);
+  const at = minute('08:01') * MINUTE_MS;
+  const data = timetableData(rows, week, study, at);
+  const mondayData = data.days[0];
+  equal(mondayData.items[0].laneCount, 2);
+  equal(mondayData.study[0].laneCount, 2);
+  equal(mondayData.study[0].lane === mondayData.items[0].lane, false);
+  equal(mondayData.study[1].task.locked, true);
+  equal(mondayData.study[1].laneCount, 1);
+  deepStrictEqual(mondayData.freeHours, [9, 12, 14, 15, 16, 17, 18, 19, 20]);
+  for (const day of data.days) {
+    deepStrictEqual(day.freeHours, freeStudySlots(snap, week, day.date, at).map(x => (x.start - day.date) / 60));
+  }
+  deepStrictEqual(snap, before);
+});
+
+test('周课表切换预览与已保存安排时空闲格同步变化，过滤其他周和已完成任务', async () => {
+  const { timetableData } = await import('../entry/src/main/ets/logic/Timetable.ets');
+  const { scheduledForWeek } = await import('../entry/src/main/ets/logic/FreeTime.ets');
+  const item = {taskId: 1, name: '阅读', start: minute('19:00'), end: minute('20:00'), durationMinutes: 60};
+  const snap = {...blankSnapshot(), tasks, plan: {weekStart: week, scheduled: [item], unscheduled: []}};
+  const preview = {weekStart: week, scheduled: [{...item, start: minute('20:00'), end: minute('21:00')}], unscheduled: []};
+  const day = plan => timetableData([], week, scheduledForWeek(snap, week, plan), now).days[0];
+  deepStrictEqual(day().freeHours, [18, 20]);
+  deepStrictEqual(day(preview).freeHours, [18, 19]);
+  deepStrictEqual(day().freeHours, [18, 20]);
+  equal(scheduledForWeek(snap, week + 7 * 1440).length, 0);
+  snap.tasks = [{...tasks[0], completedAt: now}];
+  deepStrictEqual(day().freeHours, [18, 19, 20]);
+  equal(day().study.length, 0);
+});
+
+test('AI 排程支持直接识别输入中的新任务，兼容单数小时，确认保存时与计划原子入库', async () => {
+  const { scheduledForWeek } = await import('../entry/src/main/ets/logic/FreeTime.ets');
+  const nextWeek = week + 7 * 1440;
+  await withStore(async () => {
+    const repo = await PlannerRepository.open({});
+    const emptySnap = await repo.load();
+    // 任务列表为空时，输入新任务需求也允许发起排程；仅输入纯偏好且未识别出任务则提示
+    const query = buildPlanQuery(emptySnap, nextWeek, now, '高数作业安排在周一上午');
+    deepStrictEqual(query.ids, []);
+    throws(() => smartPreview(emptySnap, nextWeek, now, query, JSON.stringify({ newTasks: [], slots: [] })), /未识别到可排程的任务/);
+
+    const aiReply = JSON.stringify({
+      newTasks: [{ n: 1, name: '高数作业', minutes: 60, deadline: null, priority: '高', split: false }],
+      slots: [{ n: 1, day: 1, start: '9:00', minutes: 60 }]
+    });
+    const result = smartPreview(emptySnap, nextWeek, now, query, aiReply);
+    equal(result.newTasks.length, 1);
+    equal(result.newTasks[0].id < 0, true);
+    equal(result.newTasks[0].name, '高数作业');
+    equal(result.newTasks[0].priority, Priority.High);
+    equal(result.plan.scheduled.length, 1);
+    equal(result.plan.scheduled[0].name, '高数作业');
+    equal(formatDate(result.plan.scheduled[0].start), '2026-11-16');
+    equal(formatTime(result.plan.scheduled[0].start), '09:00');
+    equal(result.summary.includes('已识别 1 项新任务'), true);
+    equal(result.summary.includes('采纳 1 项'), true);
+
+    // 预览阶段课表需携带 extraTasks 才展示新任务，未保存时不写入数据库
+    equal(scheduledForWeek(emptySnap, nextWeek, result.plan).length, 0);
+    equal(scheduledForWeek(emptySnap, nextWeek, result.plan, result.newTasks).length, 1);
+    equal((await repo.load()).tasks.length, 0);
+
+    // 确认保存后新任务和周计划同步入库，临时负数 ID 映射为真实正数 ID，且计划不标记待调整
+    equal(await repo.savePlan(result.plan, query.revision, query.generation, true, result.newTasks), true);
+    const saved = await repo.load();
+    equal(saved.tasks.length, 1);
+    equal(saved.tasks[0].name, '高数作业');
+    equal(saved.tasks[0].id > 0, true);
+    equal(saved.plan.scheduled.length, 1);
+    equal(saved.plan.scheduled[0].taskId, saved.tasks[0].id);
+    equal(saved.inputRevision, saved.planRevision);
+    equal(scheduledForWeek(saved, nextWeek).length, 1);
+  });
+});
+
+test('AI 排程中已有任务与新任务混合排程，不重复创建同名任务，保存失败时整批回滚', async () => {
+  const nextWeek = week + 7 * 1440;
+  await withStore(async (store) => {
+    const repo = await PlannerRepository.open({});
+    await repo.saveTask({ id: 0, name: '英语复习', deadline: nextWeek + 6 * 1440 + 1200,
+      durationMinutes: 60, priority: Priority.Normal });
+    const snap = await repo.load();
+    const query = buildPlanQuery(snap, nextWeek, now, '高数作业安排在周一上午，英语复习排在周二上午');
+    deepStrictEqual(query.ids, [snap.tasks[0].id]);
+    const aiReply = JSON.stringify({
+      newTasks: [
+        { n: 2, name: '高数作业', minutes: 60, priority: '普通' },
+        { n: 3, name: '英语复习', minutes: 60, priority: '高' }
+      ],
+      slots: [
+        { n: 2, day: 1, start: '09:00', minutes: 60 },
+        { n: 1, day: 2, start: '10:00', minutes: 60 },
+        { n: 3, day: 2, start: '10:00', minutes: 60 }
+      ]
+    });
+    const result = smartPreview(snap, nextWeek, now, query, aiReply);
+    equal(result.newTasks.length, 1);
+    equal(result.newTasks[0].name, '高数作业');
+    deepStrictEqual(result.plan.scheduled.map(x => [x.name, formatDate(x.start), formatTime(x.start)]), [
+      ['高数作业', '2026-11-16', '09:00'],
+      ['英语复习', '2026-11-17', '10:00']
+    ]);
+
+    // 注入失败验证新任务和计划一起回滚
+    await rejects(repo.savePlan({ ...result.plan, scheduled: [{ ...result.plan.scheduled[0], taskId: -99 }] },
+      query.revision, query.generation, true, result.newTasks), /未保存的新任务/);
+    const rolledBack = await repo.load();
+    equal(rolledBack.tasks.length, 1);
+    equal(rolledBack.plan, null);
+    equal(rolledBack.inputRevision, snap.inputRevision);
+  });
+});
+
+test('AI 学习复盘汇总预计算剩余目标与天数，结构化解析兼容 JSON 与纯文本兜底', async () => {
+  const { parseReviewSummary, weekTotals } = await import('../entry/src/main/ets/data/QwenService.ets');
+  const snapshot = blankSnapshot();
+  snapshot.focusSegments = [{ sessionId: 1, taskId: 1, startMs: now - 11000, endMs: now }];
+  const data = weeklyReviewForWeek(snapshot, week, now);
+  const stats = weeklyAnalytics(snapshot, data, week, now);
+  const payload = JSON.parse(weekTotals(week, Math.floor(now / MINUTE_MS), 300, 1, data, stats));
+  equal(payload.studyMinutes, 0);
+  equal(payload.remainingGoalMinutes, 300);
+  equal(payload.remainingDays, 7);
+
+  deepStrictEqual(
+    parseReviewSummary('{"headline":"迈出第一步超棒，本周刚起航","tips":["今晚先试着专注25分钟","接下来每天轻松学45分钟","多余第三条"],"quote":"慢慢来，每一点坚持都在发光。"}'),
+    { headline: '迈出第一步超棒，本周刚起航', tips: ['今晚先试着专注25分钟', '接下来每天轻松学45分钟'], quote: '慢慢来，每一点坚持都在发光。' }
+  );
+  deepStrictEqual(
+    parseReviewSummary('1. 本周已经开始行动啦\n- 先完成一轮番茄钟\n2. 拆分为每日45分钟'),
+    { headline: '本周已经开始行动啦', tips: ['先完成一轮番茄钟', '拆分为每日45分钟'], quote: '' }
+  );
+});
+
+test('AI 专注拆解正确归整番茄时长、微步骤与纯文本兜底', async () => {
+  const { parseFocusPlan } = await import('../entry/src/main/ets/data/QwenService.ets');
+  deepStrictEqual(
+    parseFocusPlan('{"recommendedMinutes":40,"encouragement":"一步步来，先搞定第一项！","steps":["梳理核心演示流程","检查排程边界用例","过一遍答辩话术","核对界面细节","多余第五步"]}', 25),
+    { recommendedMinutes: 45, encouragement: '一步步来，先搞定第一项！',
+      steps: ['梳理核心演示流程', '检查排程边界用例', '过一遍答辩话术', '核对界面细节'] }
+  );
+  deepStrictEqual(
+    parseFocusPlan('1. 打开题目与笔记\n2. 列出核心公式\n3. 完成前两道例题', 15),
+    { recommendedMinutes: 15, encouragement: '', steps: ['打开题目与笔记', '列出核心公式', '完成前两道例题'] }
+  );
+  throws(() => parseFocusPlan('{"steps":[]}', 25), /未能拆解/);
 });

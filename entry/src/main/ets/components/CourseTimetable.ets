@@ -1,7 +1,7 @@
-import type { Course, TimeRange } from '../model/PlannerModels';
+import type { Course, ScheduledTask, TimeRange } from '../model/PlannerModels';
 import { formatDate, formatTime, currentMinute } from '../logic/BeijingTime';
 import { COURSE_COLOR_NAMES, courseSlot, timetableData } from '../logic/Timetable';
-import type { TimetableData, TimetableDay, CoursePlacement } from '../logic/Timetable';
+import type { TimetableData, TimetableDay, CoursePlacement, StudyPlacement, GridPlacement } from '../logic/Timetable';
 import { Ui } from './PlannerControls';
 import { PlannerPalette } from './TaskCountdownViews';
 
@@ -34,6 +34,11 @@ interface DayContent { day: TimetableDay; data: TimetableData; index: number; }
 @Component
 export struct CourseTimetable {
   @Prop courses: Course[] = [];
+  @Prop scheduled: ScheduledTask[] = [];
+  @Prop nowMs: number = 0;
+  @Prop preview: boolean = false;
+  onStudy: (item: ScheduledTask) => void = (): void => {};
+  onFree: (hour: TimeRange, period: TimeRange) => void = (): void => {};
   @Prop viewportHeight: number = 700;
   @Prop weekStart: number = 0;
   @Prop busy: boolean = false;
@@ -50,21 +55,21 @@ export struct CourseTimetable {
   }
 
   private hourHeight(): number {
-    // Fit 08:00–22:00 below the week switcher and tabs. Extra hours may scroll vertically.
+    // Fit 08:00–22:00 below the week switcher and legend. Extra hours may scroll vertically.
     const controls = 58 + 52 + 3 * Ui.gap + HEADER_HEIGHT + 6;
     const wide = this.areaWidth >= 620;
     return Math.min(wide ? 52 : 44, Math.max(wide ? 31 : 33, Math.floor((this.viewportHeight - controls) / 14)));
   }
 
   private axisWidth(): number {
-    return this.areaWidth >= 620 ? 52 : 38;
+    return this.areaWidth >= 620 ? 52 : 40;
   }
 
-  private tileWidth(item: CoursePlacement): number {
+  private tileWidth(item: GridPlacement): number {
     return (this.areaWidth - this.axisWidth() - 2) / DAY_NAMES.length / item.laneCount - 3;
   }
 
-  private tileHeight(item: CoursePlacement): number {
+  private tileHeight(item: GridPlacement): number {
     const height = (item.end - item.start) * this.hourHeight() / 60;
     return height > 4 ? height - 2 : height;
   }
@@ -76,7 +81,9 @@ export struct CourseTimetable {
   private dayKey(day: TimetableDay, data: TimetableData): string {
     return day.date + '/' + data.startHour + '/' + data.endHour + '/' + day.items.map((item: CoursePlacement): string =>
       item.course.id + '/' + item.course.name + '/' + item.start + '/' + item.end + '/' + item.course.location +
-        '/' + item.course.teacher + '/' + item.course.colorIndex).join('|');
+        '/' + item.course.teacher + '/' + item.course.colorIndex).join('|') + ':' + day.freeHours.join(',') +
+      ':' + this.preview + ':' + day.study.map((item: StudyPlacement): string =>
+        item.task.taskId + '/' + item.task.name + '/' + item.start + '/' + item.end + '/' + item.task.locked).join('|');
   }
 
   // A second, full-size tap target for very short or overlapping classes.
@@ -85,7 +92,18 @@ export struct CourseTimetable {
       value: formatTime(item.start) + '–' + formatTime(item.end) + '  ' + item.course.name,
       action: (): void => this.onEdit(item.course)
     }));
+    for (const slot of day.study) {
+      options.push({ value: formatTime(slot.start) + '–' + formatTime(slot.end) + '  学习 · ' + slot.task.name,
+        action: (): void => this.onStudy(slot.task) });
+    }
     options.push({ value: '添加课程', action: (): void => this.onCreate(courseSlot(day.date, 480)) });
+    if (!this.preview) {
+      for (const hour of day.freeHours) {
+        const start = day.date + hour * 60;
+        options.push({ value: formatTime(start) + '–' + formatTime(start + 60) + '  空闲',
+          action: (): void => this.onFree({ start: start, end: start + 60 }, courseSlot(day.date, hour * 60)) });
+      }
+    }
     return options;
   }
 
@@ -170,6 +188,67 @@ export struct CourseTimetable {
         y: (item.start - origin) * this.hourHeight() / 60 + (this.tileHeight(item) > 4 ? 1 : 0) })
   }
 
+  private studyTitle(item: StudyPlacement): string {
+    const name = item.task.name;
+    if (this.tileWidth(item) < 44 && this.tileHeight(item) >= (item.task.locked ? 42 : 30) &&
+      /^[\u4e00-\u9fff]{4}$/.test(name)) {
+      return name.slice(0, 2) + '\n' + name.slice(2);
+    }
+    return name;
+  }
+
+  @Builder
+  private studyBlock(item: StudyPlacement, origin: number) {
+    Column() {
+      Button({ type: ButtonType.Normal }) {
+        Column({ space: 1 }) {
+          if (this.tileHeight(item) >= 15 && this.tileWidth(item) >= 12) {
+            if (item.task.locked && this.tileHeight(item) >= 30) {
+              Image($r('app.media.ui_lock')).width(11).height(11)
+                .fillColor($r('app.color.on_accent')).accessibilityLevel('no')
+            }
+            Text(this.studyTitle(item)).fontSize(this.tileWidth(item) >= 62 ? 13 : 11).maxFontScale(1.12)
+              .fontWeight(FontWeight.Medium).fontColor($r('app.color.on_accent')).textAlign(TextAlign.Center)
+              .lineHeight('14vp').wordBreak(WordBreak.BREAK_ALL).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .maxLines(Math.max(1, Math.floor((this.tileHeight(item) - (item.task.locked ? 14 : 2)) / 14)))
+          }
+        }.width('100%').padding({ left: 1, right: 1 })
+      }.width('100%').height(this.tileHeight(item)).padding(0).borderRadius(6)
+        .backgroundColor($r('app.color.accent')).enabled(!this.busy)
+        .accessibilityText((this.preview ? '预览，' : '') + '学习安排，' + item.task.name + '，' +
+          formatDate(item.start) + ' ' + formatTime(item.start) + '至' + formatTime(item.end) +
+          (item.task.locked ? '，已锁定' : '') + '，点击查看')
+        .onClick((): void => this.onStudy(item.task))
+    }.width(100 / item.laneCount + '%').padding({ left: 1, right: 1 })
+      .position({ x: 100 * item.lane / item.laneCount + '%',
+        y: (item.start - origin) * this.hourHeight() / 60 + (this.tileHeight(item) > 4 ? 1 : 0) })
+  }
+
+  @Builder
+  private hourCell(day: TimetableDay, hour: number) {
+    Button({ type: ButtonType.Normal }) {
+      Row() {
+        if (day.freeHours.includes(hour)) {
+          Row().width(7).height(7).borderRadius(4).border({ width: 1.2, color: $r('app.color.success') })
+        }
+      }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+    }.width('100%').height(this.hourHeight()).padding(0).borderRadius(0)
+      .border({ width: { top: 0.5 }, color: $r('app.color.line') })
+      .backgroundColor(Color.Transparent).enabled(!this.busy)
+      .accessibilityText(formatDate(day.date) + ' ' + hour + ' 点' +
+        (day.freeHours.includes(hour) ? '，空闲一小时，安排任务或新增课程' : '，新增课程'))
+      .onClick((event: ClickEvent): void => {
+        const minute = Math.max(0, Math.min(59, Math.floor(event.y * 60 / this.hourHeight())));
+        const period = courseSlot(day.date, hour * 60 + minute);
+        if (day.freeHours.includes(hour)) {
+          const start = day.date + hour * 60;
+          this.onFree({ start: start, end: start + 60 }, period);
+        } else {
+          this.onCreate(period);
+        }
+      })
+  }
+
   @Builder
   private dayColumn($$: DayContent) {
     Column() {
@@ -185,25 +264,18 @@ export struct CourseTimetable {
         }
       }.height(HEADER_HEIGHT).width('100%').padding(0).borderRadius(0).enabled(!this.busy)
         .backgroundColor(this.currentDay($$.day.date) ? $r('app.color.accent_soft') : $r('app.color.field'))
-        .accessibilityText(formatDate($$.day.date) + DAY_NAMES[$$.index] + '，查看或添加课程')
+        .accessibilityText(formatDate($$.day.date) + DAY_NAMES[$$.index] + '，查看当天日程和空闲时段')
         .bindMenu(this.dayMenu($$.day), { title: formatDate($$.day.date) + '  ' + DAY_NAMES[$$.index],
           backgroundColor: $r('app.color.surface'), borderRadius: Ui.controlRadius })
       Stack({ alignContent: Alignment.TopStart }) {
         Column() {
           ForEach(this.hours($$.data), (hour: number) => {
-            Button({ type: ButtonType.Normal }) {
-              Row().width('100%').height('100%')
-            }.width('100%').height(this.hourHeight()).padding(0).borderRadius(0)
-              .border({ width: { top: 0.5 }, color: $r('app.color.line') })
-              .backgroundColor(Color.Transparent).enabled(!this.busy)
-              .accessibilityText(formatDate($$.day.date) + ' ' + hour + ' 点，添加课程')
-              .onClick((event: ClickEvent): void => {
-                // 10:15、16:15 等上课时间不落在整点或半点，按实际落点选择节次。
-                const minute = Math.max(0, Math.min(59, Math.floor(event.y * 60 / this.hourHeight())));
-                this.onCreate(courseSlot($$.day.date, hour * 60 + minute));
-              })
+            this.hourCell($$.day, hour)
           }, (hour: number): string => String(hour))
         }.width('100%')
+        ForEach($$.day.study, (item: StudyPlacement) => {
+          this.studyBlock(item, $$.day.date + $$.data.startHour * 60)
+        }, (item: StudyPlacement): string => 'study/' + item.task.taskId + '/' + item.start + '/' + item.end)
         ForEach($$.day.items, (item: CoursePlacement) => {
           this.courseBlock(item, $$.day.date + $$.data.startHour * 60)
         }, (item: CoursePlacement): string => item.course.id + '/' + item.start + '/' + item.end)
@@ -234,9 +306,8 @@ export struct CourseTimetable {
   }
 
   build() {
-    Column({ space: 8 }) {
-      this.grid({ data: timetableData(this.courses, this.weekStart) })
-      Text('点星期查看当天课程，点空白时段添加课程').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+    Column() {
+      this.grid({ data: timetableData(this.courses, this.weekStart, this.scheduled, this.nowMs) })
     }.width('100%').onAreaChange((_old: Area, area: Area): void => { this.areaWidth = Number(area.width); })
   }
 }

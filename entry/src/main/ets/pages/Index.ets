@@ -8,38 +8,45 @@ import { SCHOOL_PERIODS, groupCoursesByName } from '../logic/Timetable';
 import type { CourseGroup } from '../logic/Timetable';
 import { buildSemesterCourses, semesterWeek, SEMESTER_COURSE_SET, SEMESTER_WEEK_COUNT } from '../data/SemesterTimetable';
 import { PlannerRepository, PlannerStateError } from '../data/PlannerRepository';
+import { QwenSettings } from '../components/QwenSettings';
+import { QwenPanel } from '../components/QwenPanel';
+import type { TaskDraft } from '../data/QwenService';
 import { TaskReminders } from '../data/TaskReminders';
 import { currentMinute, DAY_MINUTES, formatDate, formatTime, MINUTE_MS, parseBeijing,
   startOfBeijingWeek, WEEK_MINUTES } from '../logic/BeijingTime';
 import { buildRepeatedCourses, CourseRepeat } from '../logic/CourseRepeat';
 import { comparePlanTimes, hasExpiredPlanPreview } from '../logic/PlanChanges';
 import type { PlanTimeChange } from '../logic/PlanChanges';
+import { buildPlanQuery, smartPreview } from '../logic/SmartPlan';
+import type { PlanQuery } from '../logic/SmartPlan';
 import { generatePlan } from '../logic/Scheduler';
 import { DEFAULT_POMODORO_MINUTES } from '../logic/Workbench';
-import type { FocusTimerSettings } from '../model/PlannerModels';
-import { freeStudySlots, placeTaskInFreeSlot, tasksForFreeSlot, unallocatedTasks, weekStudyWindows } from '../logic/FreeTime';
+import type { FocusPlanState, FocusTimerSettings } from '../model/PlannerModels';
+import { scheduledForWeek, placeTaskInFreeSlot, tasksForFreeSlot, unallocatedTasks, weekStudyWindows } from '../logic/FreeTime';
 import type { ManualTaskOption } from '../logic/FreeTime';
 import { parseDuration, validateRange, validateTaskSchedule } from '../logic/Validation';
 import { Course, FocusSegment, PlanLockReason, PlanLockWarning, PlanResult, PlannerSnapshot, Priority, RecordKind,
   ScheduledTask, Task, TimeRange, TaskCategory, UnscheduledReason, UnscheduledTask } from '../model/PlannerModels';
 
-enum Page { Today, Tasks, Week, Focus, Review }
+enum Page { Today, Tasks, Week, Focus, Review, AiSettings }
 const REMINDER_LEADS: number[] = [0, 60, 1440];
 const TASK_PRIORITIES: Priority[] = [Priority.Low, Priority.Normal, Priority.High];
 const REPEAT_PATTERNS: CourseRepeat[] = [CourseRepeat.Every, CourseRepeat.Odd, CourseRepeat.Even];
-const PAGE_TITLES: string[] = ['今日概览', '学习任务', '周计划', '专注计时', '学习复盘'];
-enum MenuDestination { Today, Tasks, Courses, Availability, Plan, Focus, Review }
+const PAGE_TITLES: string[] = ['今日概览', '学习任务', '周课表', '专注计时', '学习复盘', 'AI 配置'];
+enum MenuDestination { Today, Tasks, Plan, Focus, Review, AiSettings }
 interface MenuItem { label: string; destination: MenuDestination; icon: Resource; }
 const STUDY_MENU: MenuItem[] = [
   { label: '今日概览', destination: MenuDestination.Today, icon: $r('app.media.ui_today') },
   { label: '学习任务', destination: MenuDestination.Tasks, icon: $r('app.media.ui_task') },
-  { label: '课程表', destination: MenuDestination.Courses, icon: $r('app.media.ui_course') },
-  { label: '空闲时段', destination: MenuDestination.Availability, icon: $r('app.media.ui_clock') },
-  { label: '周计划', destination: MenuDestination.Plan, icon: $r('app.media.ui_plan') }
+  { label: '周课表', destination: MenuDestination.Plan, icon: $r('app.media.ui_course') }
 ];
 const FOCUS_MENU: MenuItem[] = [
   { label: '专注计时', destination: MenuDestination.Focus, icon: $r('app.media.ui_focus') },
   { label: '学习复盘', destination: MenuDestination.Review, icon: $r('app.media.ui_review') }
+];
+
+const SETTINGS_MENU: MenuItem[] = [
+  { label: 'AI 配置', destination: MenuDestination.AiSettings, icon: $r('app.media.ui_lock') }
 ];
 
 function emptySnapshot(): PlannerSnapshot {
@@ -124,16 +131,21 @@ struct Index {
   @State busy: boolean = false;
   @State ready: boolean = false;
   @State page: Page = Page.Today;
+  @State openAi: boolean = false;
   @State nowMs: number = Date.now();
   @State snapshot: PlannerSnapshot = emptySnapshot();
   @State kind: RecordKind = RecordKind.Course;
   @State week: number = startOfBeijingWeek(currentMinute());
   @State preview: PlanResult = emptyPlan();
   @State previewChanges: PlanTimeChange[] = [];
+  @State previewNewTasks: Task[] = [];
   @State previewReady: boolean = false;
+  @State planEpoch: number = 0;
+  @State previewSummary: string = '';
   @State completedList: boolean = false;
   @State detailId: number = 0;
-  @State manageWeek: boolean = false;
+  @State plannerOpen: boolean = false;
+  @State showStudyList: boolean = false;
   @State notice: string = '';
   @State noticeError: boolean = false;
 
@@ -148,9 +160,9 @@ struct Index {
   @State showCourseList: boolean = false;
   @State teacher: string = '';
   @State colorIndex: number = 0;
-  @State freeDayIndex: number = Math.floor((currentMinute() - startOfBeijingWeek(currentMinute())) / DAY_MINUTES);
   @State focusTaskId: number = 0;
   @State focusSettings: FocusTimerSettings = { pomodoroMode: true, pomodoroMinutes: DEFAULT_POMODORO_MINUTES };
+  @State focusPlans: FocusPlanState[] = [];
   @State manualOpen: boolean = false;
   @State manualSlot: TimeRange = { start: 0, end: 0 };
   @State manualTaskId: number = 0;
@@ -184,6 +196,10 @@ struct Index {
   onBackPress(): boolean {
     if (this.drawerOpen) {
       this.drawerOpen = false;
+      return true;
+    }
+    if (this.page === Page.AiSettings) {
+      this.navigate(Page.Today);
       return true;
     }
     if (!this.editorOpen && !this.busy && this.page === Page.Tasks && this.detailId > 0) {
@@ -260,13 +276,14 @@ struct Index {
     }
   }
 
-  private navigate(page: Page): void {
+  private navigate(page: Page, openAi: boolean = false): void {
+    this.openAi = openAi;
     this.drawerOpen = false;
     this.manualOpen = false;
     if (this.page !== page) {
       this.editorOpen = false;
       this.detailId = 0;
-      this.manageWeek = false;
+      this.plannerOpen = false;
       this.kind = page === Page.Tasks ? RecordKind.Task : RecordKind.Course;
       this.message('');
       this.page = page;
@@ -287,13 +304,13 @@ struct Index {
     return this.snapshot.tasks.concat(this.snapshot.archivedTasks).filter((t: Task): boolean => t.id === this.detailId);
   }
 
-  private openWeek(): void {
-    this.navigate(Page.Week);
+  private openWeek(openAi: boolean = false, planner: boolean = false): void {
+    this.navigate(Page.Week, openAi);
+    this.plannerOpen = openAi || planner;
     const current = startOfBeijingWeek(currentMinute());
     if (this.week !== current) {
       this.week = current;
-      this.freeDayIndex = this.initialFreeDay();
-      this.previewReady = false;
+      this.clearPreview();
     }
   }
 
@@ -381,7 +398,7 @@ struct Index {
         const snapshot = await repository.load();
         if (this.previewReady && (this.previewRevision !== snapshot.inputRevision ||
           this.previewPlanGeneration !== snapshot.planGeneration)) {
-          this.previewReady = false;
+          this.clearPreview();
         }
         this.snapshot = snapshot;
         this.nowMs = Date.now();
@@ -389,7 +406,7 @@ struct Index {
         return true;
       } catch (error) {
         this.ready = false;
-        this.previewReady = false;
+        this.clearPreview();
         this.message('记录已保存，请重新加载本地数据。', true);
         return false;
       }
@@ -441,7 +458,10 @@ struct Index {
   }
 
   private startFocus(id: number): void {
-    const settings = this.focusSettings;
+    const task = this.snapshot.tasks.find((item: Task): boolean => item.id === id);
+    const minutes = Math.max(1, Math.min(1440, task?.remainingMinutes ?? task?.durationMinutes ?? DEFAULT_POMODORO_MINUTES));
+    const settings: FocusTimerSettings = { pomodoroMode: this.focusSettings.pomodoroMode, pomodoroMinutes: minutes };
+    this.focusSettings = settings;
     this.updateData('开始专注', (r: PlannerRepository): Promise<void> => r.startFocus(id, Date.now(), settings), '');
   }
 
@@ -456,22 +476,34 @@ struct Index {
     }
   }
 
-  private clearFocus(id: number): void {
+  private saveFocusPlan(plan: FocusPlanState): void {
+    const kept = this.focusPlans.filter((item: FocusPlanState): boolean => item.taskId !== plan.taskId);
+    kept.push(plan);
+    this.focusPlans = kept;
+  }
+
+  private async settleFocus(id: number, remainingMinutes?: number): Promise<void> {
     const focus = this.snapshot.activeFocus;
     if (focus?.id !== id) {
       return;
     }
-    this.focusTaskId = focus.taskId;
+    this.focusTaskId = remainingMinutes === 0 ? 0 : focus.taskId;
     this.focusSettings = { pomodoroMode: focus.pomodoroMode, pomodoroMinutes: focus.pomodoroMinutes };
-    this.updateData('清空计时', (r: PlannerRepository): Promise<void> => r.finishFocus(id, Date.now()),
-      '计时已清空，专注时间已保留。');
+    const completed = remainingMinutes === 0;
+    const saved = await this.updateData('结束专注',
+      (r: PlannerRepository): Promise<void> => r.finishFocus(id, Date.now(), remainingMinutes),
+      completed ? '太棒了！任务已完成，专注记录已保存。' : '专注已结束，进度与学习时长已保存。',
+      completed ? focus.taskId : 0);
+    if (saved && completed) {
+      this.focusPlans = this.focusPlans.filter((item: FocusPlanState): boolean => item.taskId !== focus.taskId);
+    }
   }
 
   private message(text: string, error: boolean = false): void {
     this.noticeError = error;
-    if (!error && (text === '记录已保存。' || text === '记录已删除。' || text === '学习计划已保存。' ||
+    if (!error && (text === '记录已保存。' || text === '记录已删除。' || text.startsWith('学习计划已保存') ||
       text === '每周学习目标已保存。' || text === '已锁定该时段。' || text === '已解锁该时段。' ||
-      text === '计时已清空，专注时间已保留。' || text.startsWith('本学期课表已录入'))) {
+      text.startsWith('专注已结束') || text.startsWith('太棒了！任务已完成') || text.startsWith('本学期课表已录入'))) {
       this.notice = '';
       try {
         this.getUIContext().getPromptAction().showToast({ message: text, duration: 2000 });
@@ -492,7 +524,8 @@ struct Index {
     this.remainingError = '';
   }
 
-  private newRecord(): void {
+  private newRecord(openAi: boolean = false): void {
+    this.openAi = openAi;
     this.editId = 0;
     this.courseRepeatOpen = false;
     this.courseRepeatError = '';
@@ -563,15 +596,6 @@ struct Index {
     this.remaining = String(item.remainingMinutes ?? item.durationMinutes);
     this.colorIndex = item.colorIndex ?? 0;
     this.category = item.category ?? TaskCategory.Unclassified;
-  }
-
-  private selectKind(kind: RecordKind): void {
-    if (this.kind !== kind) {
-      this.editorOpen = false;
-      this.kind = kind;
-      this.message('');
-      this.scroller.scrollEdge(Edge.Top);
-    }
   }
 
   private async saveRecord(): Promise<void> {
@@ -679,7 +703,7 @@ struct Index {
 
   private async refreshAfterEdit(repository: PlannerRepository, success: string, warning: boolean = false): Promise<void> {
     const hadPreview = this.previewReady;
-    this.previewReady = false;
+    this.clearPreview();
     this.editorOpen = false;
     try {
       this.snapshot = await repository.load();
@@ -721,21 +745,41 @@ struct Index {
 
   private moveWeek(weeks: number): void {
     this.week += weeks * WEEK_MINUTES;
-    this.freeDayIndex = this.initialFreeDay();
     this.manualOpen = false;
     this.editorOpen = false;
-    this.previewReady = false;
+    this.clearPreview();
     this.message('');
   }
 
+  private clearPreview(): void {
+    this.previewReady = false;
+    this.previewNewTasks = [];
+  }
+
   private makePreview(): void {
-    const previous = this.snapshot.plan;
+    this.planEpoch++;
     const plan = generatePlan(this.snapshot.courses, this.snapshot.tasks, weekStudyWindows(this.week), this.week,
-      Date.now(), previous);
+      Date.now(), this.snapshot.plan);
+    this.showPreview(plan, '');
+  }
+
+  private receivePlan(query: PlanQuery, response: string): void {
+    if (this.busy || !this.ready || this.page !== Page.Week || !this.plannerOpen || this.editorOpen || this.manualOpen) {
+      throw new Error('当前计划状态已变化，请重新排程。');
+    }
+    const preview = smartPreview(this.snapshot, this.week, Date.now(), query, response);
+    this.showPreview(preview.plan, preview.summary, preview.newTasks);
+  }
+
+  private showPreview(plan: PlanResult, summary: string, newTasks: Task[] = []): void {
     this.preview = plan;
-    this.previewChanges = comparePlanTimes(previous, plan);
+    this.previewSummary = summary;
+    this.previewNewTasks = newTasks;
+    this.previewChanges = comparePlanTimes(this.snapshot.plan, plan);
     this.previewRevision = this.snapshot.inputRevision;
     this.previewPlanGeneration = this.snapshot.planGeneration;
+    this.plannerOpen = false;
+    this.showStudyList = true;
     this.previewReady = true;
     this.message('');
   }
@@ -779,16 +823,24 @@ struct Index {
       this.message('请先生成一份新的预览。', true);
       return;
     }
-    if (hasExpiredPlanPreview(this.preview, this.snapshot.tasks, Date.now())) {
-      this.makePreview();
-      this.message('时间已变化，已重新排程。请查看新预览后确认。', true);
+    if (hasExpiredPlanPreview(this.preview, this.snapshot.tasks.concat(this.previewNewTasks), Date.now())) {
+      if (this.previewSummary) {
+        this.clearPreview();
+        this.message('预览中的时段已过，请重新生成 AI 或本地预览。', true);
+      } else {
+        this.makePreview();
+        this.message('时间已变化，已重新排程。请查看新预览后确认。', true);
+      }
       return;
     }
     this.busy = true;
+    const addedCount = this.previewNewTasks.length;
     try {
-      if (await repository.savePlan(this.preview, this.previewRevision, this.previewPlanGeneration)) {
-        this.previewReady = false;
-        await this.refreshAfterEdit(repository, '学习计划已保存。');
+      if (await repository.savePlan(this.preview, this.previewRevision, this.previewPlanGeneration, true,
+        this.previewNewTasks)) {
+        this.clearPreview();
+        await this.refreshAfterEdit(repository, addedCount > 0 ?
+          `学习计划已保存，并新增 ${addedCount} 项学习任务。` : '学习计划已保存。');
       } else {
         await this.refreshAfterEdit(repository, '计划或录入数据已更新，请重新预览。', true);
       }
@@ -798,11 +850,6 @@ struct Index {
     } finally {
       this.busy = false;
     }
-  }
-
-  private selectWeekList(kind: RecordKind): void {
-    this.manageWeek = true;
-    this.selectKind(kind);
   }
 
   private weekCourses(): Course[] {
@@ -818,24 +865,49 @@ struct Index {
       `${course.id}/${course.start}/${course.end}/${course.teacher}/${course.location}/${course.colorIndex}`).join('|');
   }
 
-  private initialFreeDay(): number {
-    const day = Math.floor((currentMinute() - this.week) / DAY_MINUTES);
-    return day >= 0 && day <= 6 ? day : 0;
+  private gridSchedule(): ScheduledTask[] {
+    return scheduledForWeek(this.snapshot, this.week, this.previewReady ? this.preview : this.snapshot.plan,
+      this.previewReady ? this.previewNewTasks : []);
   }
 
-  private freeDay(): number {
-    return this.week + this.freeDayIndex * DAY_MINUTES;
+  private chooseFreeHour(slot: TimeRange, period: TimeRange): void {
+    if (this.previewReady) {
+      this.getUIContext().showAlertDialog({
+        title: '正在预览周计划', message: '请先确认保存或取消预览，再手动安排这个时段。',
+        confirm: { value: '知道了', action: (): void => {} }
+      });
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: this.dayLabel(slot.start) + '  ' + formatTime(slot.start) + '–' + formatTime(slot.end),
+      message: '选择任务或按节次加课。',
+      primaryButton: { value: '新增课程', action: (): void => this.createCourseAt(period) },
+      secondaryButton: { value: '安排任务', action: (): void => this.openManualSlot(slot) }
+    });
   }
 
-  private freeDayHasPassed(): boolean {
-    return this.freeDay() + DAY_MINUTES <= Math.floor(this.nowMs / MINUTE_MS);
-  }
-
-  private daySlots(): TimeRange[] {
-    return freeStudySlots(this.snapshot, this.week, this.freeDay(), this.nowMs, this.freeDayHasPassed());
+  private inspectStudy(item: ScheduledTask): void {
+    const detail = this.dayLabel(item.start) + '  ' + formatTime(item.start) + '–' + formatTime(item.end) +
+      (item.locked ? ' · 已锁定' : '');
+    if (this.previewReady || !this.canLockPlanItem(item)) {
+      this.getUIContext().showAlertDialog({
+        title: item.name, message: detail + (this.previewReady ? '\n预览中，保存后可管理时段。' : ''),
+        confirm: { value: '关闭', action: (): void => {} }
+      });
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: item.name, message: detail,
+      buttons: [
+        { value: item.locked ? '解锁' : '锁定', action: (): void => { this.togglePlanLock(item); } },
+        { value: '移出', fontColor: $r('app.color.danger'), action: (): void => this.askRemoveAllocation(item) },
+        { value: '关闭', action: (): void => {} }
+      ]
+    });
   }
 
   private openManualSlot(slot: TimeRange): void {
+    this.nowMs = Date.now();
     this.manualSlot = slot;
     this.manualTaskId = 0;
     this.manualError = '';
@@ -905,7 +977,7 @@ struct Index {
     }
     await this.persistManualChange({ weekStart: plan.weekStart, scheduled: kept,
       unscheduled: plan.unscheduled.filter((entry: UnscheduledTask): boolean => entry.taskId !== item.taskId) },
-      '已移出这段安排，可以在空闲时段重新选择。');
+      '已移出这段安排，可以点空闲圆圈重新选择。');
   }
 
   private async persistManualChange(plan: PlanResult, success: string): Promise<void> {
@@ -921,7 +993,7 @@ struct Index {
         this.manualOpen = false;
         await this.refreshAfterEdit(repository, success);
       } else {
-        this.previewReady = false;
+        this.clearPreview();
         this.snapshot = await repository.load();
         const failure = '课程或计划已变更，请重新选择时段。';
         if (this.manualOpen) {
@@ -974,7 +1046,7 @@ struct Index {
         if (this.page === Page.Tasks && this.detailId === 0) {
           ActionButton({ label: '添加', hint: '添加学习任务', showIcon: true, primary: true,
             locked: this.busy || !this.ready, onTap: (): void => this.newRecord() })
-        } else if (this.page === Page.Week && this.manageWeek && this.kind === RecordKind.Course) {
+        } else if (this.page === Page.Week) {
           ActionButton({ label: '加课', showIcon: true, primary: true, hint: '新增课程',
             locked: this.busy || !this.ready,
             onTap: (): void => this.createCourseAt({ start: this.week + 8 * 60, end: this.week + 9 * 60 + 45 }) })
@@ -1001,10 +1073,10 @@ struct Index {
     if (this.page === Page.Review) {
       return MenuDestination.Review;
     }
-    if (!this.manageWeek) {
-      return MenuDestination.Plan;
+    if (this.page === Page.AiSettings) {
+      return MenuDestination.AiSettings;
     }
-    return this.kind === RecordKind.Course ? MenuDestination.Courses : MenuDestination.Availability;
+    return MenuDestination.Plan;
   }
 
   private selectMenu(destination: MenuDestination): void {
@@ -1019,19 +1091,17 @@ struct Index {
       this.navigate(Page.Focus);
     } else if (destination === MenuDestination.Review) {
       this.navigate(Page.Review);
+    } else if (destination === MenuDestination.AiSettings) {
+      this.navigate(Page.AiSettings);
     } else {
       this.navigate(Page.Week);
-      this.manageWeek = destination !== MenuDestination.Plan;
-      this.kind = destination === MenuDestination.Availability ? RecordKind.Availability : RecordKind.Course;
+      this.kind = RecordKind.Course;
     }
   }
 
   private pageTitle(): string {
     if (this.page === Page.Tasks && this.detailId > 0) {
       return '任务详情';
-    }
-    if (this.page === Page.Week && this.manageWeek) {
-      return this.kind === RecordKind.Course ? '课程表' : '空闲时段';
     }
     return PAGE_TITLES[this.page];
   }
@@ -1084,6 +1154,8 @@ struct Index {
             this.menuGroup(STUDY_MENU)
             Text('专注与复盘').fontSize(13).fontColor($r('app.color.sidebar_muted')).padding({ top: 20, bottom: 8, left: 12 })
             this.menuGroup(FOCUS_MENU)
+            Text('设置').fontSize(13).fontColor($r('app.color.sidebar_muted')).padding({ top: 20, bottom: 8, left: 12 })
+            this.menuGroup(SETTINGS_MENU)
           }.width('100%').alignItems(HorizontalAlign.Start)
         }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.Top)
       }.width('82%').constraintSize({ maxWidth: 320 }).height('100%').padding(Ui.pad)
@@ -1182,61 +1254,19 @@ struct Index {
   }
 
   @Builder
-  private weekRecords() {
-    if (this.kind === RecordKind.Course) {
-      CourseTimetable({ courses: this.weekCourses(), weekStart: this.week, busy: this.busy, viewportHeight: this.viewportHeight,
-        onCreate: (range: TimeRange): void => this.createCourseAt(range),
-        onEdit: (course: Course): void => this.editCourse(course) })
-      Row({ space: 6 }) {
-        Text('本周 ' + this.weekCourseGroups().length + ' 门 · ' + this.weekCourses().length + ' 次' +
-          '  /  共 ' + this.snapshot.courses.length + ' 次').fontSize(Ui.caption)
-          .fontColor($r('app.color.muted')).layoutWeight(1)
-        ActionButton({ label: this.showCourseList ? '收起列表' : '课程列表', showIcon: true,
-          icon: $r('app.media.ui_next'), angle: this.showCourseList ? -90 : 90, locked: this.busy,
-          onTap: (): void => { this.showCourseList = !this.showCourseList; } })
-      }.width('100%')
-      if (this.showCourseList) {
-        ForEach(this.weekCourseGroups(), (group: CourseGroup) => {
-          this.courseGroupCard(group)
-        }, (group: CourseGroup): string => this.courseGroupKey(group))
-      }
-    } else {
-      this.freeTimePage()
-    }
-  }
-
-  @Builder
-  private freeTimePage() {
-    SegmentedTabs({ labels: ['周一', '周二', '周三', '周四', '周五', '周六', '周日'], compact: true,
-      selectedIndex: this.freeDayIndex, locked: this.busy,
-      onSelect: (index: number): void => { this.freeDayIndex = index; this.message(''); } })
-    Row({ space: 8 }) {
-      Column({ space: 4 }) {
-        Text(this.dayLabel(this.freeDay())).fontSize(Ui.title).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.ink'))
-        Text(this.freeDayHasPassed() ? '该日期已过去，仅供查看' : '08:00–21:00 · 每段 1 小时，任选一段')
-          .fontSize(Ui.caption).fontColor($r('app.color.muted'))
-      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      Text(this.daySlots().length + ' 段空闲').fontSize(Ui.caption).fontColor($r('app.color.accent'))
+  private courseList() {
+    Row({ space: 6 }) {
+      Text('本周 ' + this.weekCourseGroups().length + ' 门 · ' + this.weekCourses().length + ' 次' +
+        '  /  共 ' + this.snapshot.courses.length + ' 次').fontSize(Ui.caption)
+        .fontColor($r('app.color.muted')).layoutWeight(1)
+      ActionButton({ label: this.showCourseList ? '收起列表' : '课程列表', showIcon: true,
+        icon: $r('app.media.ui_next'), angle: this.showCourseList ? -90 : 90, locked: this.busy,
+        onTap: (): void => { this.showCourseList = !this.showCourseList; } })
     }.width('100%')
-    if (this.daySlots().length === 0) {
-      this.empty('当天没有整小时空档', '有课或已有安排的时段会跳过。可以切换日期。')
-    } else {
-      GridRow({ columns: { xs: 2, sm: 3, md: 4 }, gutter: 8,
-        breakpoints: { value: ['480vp', '720vp'], reference: BreakpointsReference.ComponentSize } }) {
-        ForEach(this.daySlots(), (slot: TimeRange) => {
-          GridCol() {
-            Button(formatTime(slot.start) + '–' + formatTime(slot.end), { type: ButtonType.Normal })
-              .width('100%').constraintSize({ minHeight: Ui.touch + 6 }).padding({ left: 4, right: 4 })
-              .fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
-              .backgroundColor($r('app.color.glass_surface'))
-              .border({ width: 1, color: $r('app.color.glass_border'), radius: Ui.controlRadius })
-              .accessibilityText(formatTime(slot.start) + '至' + formatTime(slot.end) +
-                (this.freeDayHasPassed() ? '，仅供查看' : '，安排任务'))
-              .enabled(!this.busy && !this.freeDayHasPassed()).onClick((): void => this.openManualSlot(slot))
-          }
-        }, (slot: TimeRange): string => String(slot.start))
-      }.width('100%')
+    if (this.showCourseList) {
+      ForEach(this.weekCourseGroups(), (group: CourseGroup) => {
+        this.courseGroupCard(group)
+      }, (group: CourseGroup): string => this.courseGroupKey(group))
     }
   }
 
@@ -1340,6 +1370,20 @@ struct Index {
   private choosePriority(level: Priority): void {
     this.getUIContext().getFocusController().clearFocus();
     this.priority = level;
+  }
+
+  private fillTask(draft: TaskDraft): void {
+    if (!this.editorOpen || this.editId !== 0 || this.kind !== RecordKind.Task || this.busy) {
+      return;
+    }
+    this.clearFieldErrors();
+    this.name = draft.name;
+    this.date = draft.date;
+    this.endTime = draft.time;
+    this.updateTaskDuration(String(draft.minutes));
+    this.priority = draft.priority;
+    this.taskScheduleExpanded = true;
+    this.message('');
   }
 
   private updateTaskDuration(value: string): void {
@@ -1448,6 +1492,9 @@ struct Index {
       Divider().color($r('app.color.line'))
       Scroll() {
         Column({ space: 14 }) {
+          if (this.kind === RecordKind.Task && this.editId === 0) {
+            QwenPanel({ initiallyExpanded: this.openAi, locked: this.busy, onUse: (draft: TaskDraft): void => this.fillTask(draft) })
+          }
           if (this.kind !== RecordKind.Availability) {
             PlannerField({ label: kindLabel(this.kind) + '名称', value: this.name,
               hint: this.kind === RecordKind.Course ? '如 软件工程' : '如 期末考试、高数作业', error: this.nameError,
@@ -1574,7 +1621,7 @@ struct Index {
   private empty(title: string, hint: string) {
     Column({ space: 8 }) {
       Image(this.page === Page.Tasks ? $r('app.media.ui_task') :
-        this.manageWeek ? $r('app.media.ui_clock') : $r('app.media.ui_plan'))
+        $r('app.media.ui_plan'))
         .width(28).height(28).fillColor($r('app.color.accent')).accessibilityLevel('no').margin({ bottom: 4 })
       Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
       Text(hint).fontSize(Ui.caption).fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
@@ -1583,7 +1630,7 @@ struct Index {
 
   @Builder
   private planPage() {
-    Column({ space: Ui.gap }) {
+    Column({ space: 5 }) {
       WeekSwitcher({ weekStart: this.week, caption: semesterWeek(this.week) > 0 ?
         '第 ' + semesterWeek(this.week) + ' 周' : '规划周', busy: this.busy,
         onMove: (delta: number): void => this.moveWeek(delta),
@@ -1593,55 +1640,59 @@ struct Index {
             this.moveWeek(delta);
           }
         } })
-      SegmentedTabs({ labels: ['安排', '课程', '空闲时段'],
-        selectedIndex: !this.manageWeek ? 0 : this.kind === RecordKind.Course ? 1 : 2, locked: this.busy,
-        onSelect: (index: number): void => {
-          if (index === 0) {
-            this.manageWeek = false;
-            this.message('');
-          } else {
-            this.selectWeekList(index === 1 ? RecordKind.Course : RecordKind.Availability);
-          }
-        } })
-      if (!this.manageWeek) {
-        Row({ space: 8 }) {
-          Text(this.previewReady ? '预览 · 未保存' : this.snapshot.plan?.weekStart !== this.week ?
-            '尚未生成' : this.snapshot.inputRevision !== this.snapshot.planRevision ? '待调整' : '已保存')
-            .fontSize(Ui.body).fontWeight(FontWeight.Medium)
-            .fontColor(!this.previewReady && this.snapshot.plan?.weekStart === this.week &&
-              this.snapshot.inputRevision !== this.snapshot.planRevision ? $r('app.color.warning') : $r('app.color.muted'))
-            .layoutWeight(1)
-          ActionButton({ label: this.previewReady ? '刷新预览' : this.snapshot.plan?.weekStart === this.week ?
-            '重排预览' : '生成预览', primary: !this.previewReady, locked: this.busy,
-            onTap: (): void => this.makePreview() })
-        }.width('100%')
+      Row({ space: 6 }) {
+        Row().width(12).height(14).borderRadius(3).backgroundColor($r('app.color.course_0'))
+          .border({ width: 0.5, color: $r('app.color.accent') })
+        Text('课程').fontSize(Ui.caption).fontColor($r('app.color.ink'))
+        Row().width(12).height(14).borderRadius(3).margin({ left: 6 }).backgroundColor($r('app.color.accent'))
+        Text('学习安排').fontSize(Ui.caption).fontColor($r('app.color.ink'))
+        Row().width(8).height(8).borderRadius(4).margin({ left: 6 })
+          .border({ width: 1.2, color: $r('app.color.success') })
+        Text('空闲').fontSize(Ui.caption).fontColor($r('app.color.ink'))
+        Blank()
+        ActionButton({ label: this.plannerOpen ? '收起' : '排程', showIcon: true,
+          icon: $r('app.media.ui_next'), angle: this.plannerOpen ? -90 : 90, locked: this.busy,
+          onTap: (): void => { this.plannerOpen = !this.plannerOpen; this.openAi = false; } })
+      }.width('100%')
+      if (this.plannerOpen) {
+        QwenPanel({ planMode: true, locked: this.busy, weekStart: this.week, planEpoch: this.planEpoch,
+          buildQuery: (preferences: string): PlanQuery =>
+            buildPlanQuery(this.snapshot, this.week, Date.now(), preferences),
+          onPlan: (query: PlanQuery, response: string): void => this.receivePlan(query, response),
+          onLocalPlan: (): void => this.makePreview() })
       }
-      if (this.manageWeek) {
-        this.weekRecords()
-      } else if (this.previewReady) {
+      if (this.previewReady) {
+        Row({ space: 4 }) {
+          Text('预览 · 未保存').fontSize(Ui.caption).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.warning')).layoutWeight(1)
+          ActionButton({ label: '取消预览', locked: this.busy, onTap: (): void => {
+            this.planEpoch++;
+            this.clearPreview();
+            this.message('');
+          } })
+          ActionButton({ label: '确认保存', primary: true, locked: this.busy, onTap: (): void => { this.confirmPlan(); } })
+        }.width('100%')
+      } else if (this.snapshot.plan?.weekStart === this.week && this.snapshot.inputRevision !== this.snapshot.planRevision) {
+        Text('计划待调整 · 课表显示上次保存的安排，请重新排程。').fontSize(Ui.caption)
+          .fontColor($r('app.color.warning')).width('100%').padding(10)
+          .backgroundColor($r('app.color.warning_surface')).borderRadius(Ui.controlRadius)
+      }
+      CourseTimetable({ courses: this.weekCourses(), scheduled: this.gridSchedule(), nowMs: this.nowMs,
+        preview: this.previewReady, weekStart: this.week, busy: this.busy, viewportHeight: this.viewportHeight,
+        onCreate: (range: TimeRange): void => this.createCourseAt(range),
+        onEdit: (course: Course): void => this.editCourse(course),
+        onFree: (slot: TimeRange, period: TimeRange): void => this.chooseFreeHour(slot, period),
+        onStudy: (item: ScheduledTask): void => this.inspectStudy(item) })
+      this.courseList()
+      if (this.previewReady) {
+        if (this.previewSummary) {
+          Text(this.previewSummary).fontSize(14).fontColor($r('app.color.ink')).width('100%')
+            .padding(Ui.gap).backgroundColor($r('app.color.field')).borderRadius(Ui.controlRadius)
+        }
         this.previewDifferences()
         this.planResults({ plan: this.preview, canLock: false })
-        Row({ space: 8 }) {
-          Column() {
-            ChoiceButton({ label: '取消预览', locked: this.busy, onTap: (): void => {
-              this.previewReady = false;
-              this.message('');
-            } })
-          }.layoutWeight(1)
-          Column() {
-            ChoiceButton({ label: this.busy ? '正在保存…' : '确认保存', primary: true, locked: this.busy,
-              onTap: (): void => { this.confirmPlan(); } })
-          }.layoutWeight(1)
-        }.width('100%').constraintSize({ maxWidth: 420 })
       } else if (this.snapshot.plan !== null && this.snapshot.plan.weekStart === this.week) {
-        if (this.snapshot.inputRevision !== this.snapshot.planRevision) {
-          Text('录入内容已变更。下方仍是上次保存的安排，请重新预览。').fontSize(14)
-            .fontColor($r('app.color.warning')).width('100%').padding(Ui.gap)
-            .backgroundColor($r('app.color.warning_surface')).borderRadius(Ui.controlRadius)
-        }
         this.planResults({ plan: this.snapshot.plan, canLock: true })
-      } else {
-        this.empty('本周还没有计划', '可在空闲时段手动安排，也可以为待办生成周计划。')
       }
     }.width('100%')
   }
@@ -1675,42 +1726,48 @@ struct Index {
   @Builder
   private planResults($$: PlanView) {
     Column({ space: 10 }) {
-      Row({ space: 8 }) {
-        Text('已安排').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-        Text($$.plan.scheduled.length + ' 个时段').fontSize(Ui.caption).fontColor($r('app.color.success'))
-          .padding({ left: 9, right: 9, top: 4, bottom: 4 }).backgroundColor($r('app.color.scheduled_surface'))
-          .borderRadius(10)
+      Row() {
+        Text(this.previewReady ? '预览安排' : '已保存安排').fontSize(Ui.body).fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.ink')).layoutWeight(1)
+        ActionButton({ label: this.gridSchedule().length + ' 个时段', showIcon: true,
+          icon: $r('app.media.ui_next'), angle: this.showStudyList ? -90 : 90, locked: this.busy,
+          onTap: (): void => { this.showStudyList = !this.showStudyList; } })
+      }.width('100%')
+      if (this.showStudyList) {
+        ForEach(this.gridSchedule(), (item: ScheduledTask) => {
+          Row({ space: 8 }) {
+            Column({ space: 4 }) {
+              Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+              Text(this.dayLabel(item.start) + '  ' + formatTime(item.start) + '–' +
+                (formatDate(item.start) === formatDate(item.end) ? '' : this.dayLabel(item.end) + ' ') + formatTime(item.end))
+                .fontSize(14).fontColor($r('app.color.muted'))
+              Row({ space: 4 }) {
+                if (item.locked === true) {
+                  Image($r('app.media.ui_lock')).width(15).height(15).fillColor($r('app.color.accent')).accessibilityLevel('no')
+                  Text('已锁定 ·').fontSize(Ui.caption).fontColor($r('app.color.accent'))
+                }
+                if (this.previewReady && item.taskId < 0) {
+                  Text('新任务 ·').fontSize(Ui.caption).fontColor($r('app.color.success'))
+                }
+                Text(item.durationMinutes + ' 分钟').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+              }
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            if ($$.canLock && this.canLockPlanItem(item)) {
+              Column() {
+                ActionButton({ label: item.locked === true ? '解锁' : '锁定',
+                  hint: (item.locked === true ? '解锁' : '锁定') + item.name + rangeLabel(item.start, item.end),
+                  locked: this.busy, onTap: (): void => { this.togglePlanLock(item); } })
+                if (item.end * MINUTE_MS > this.nowMs) {
+                  ActionButton({ label: '移出', danger: true, hint: '移出' + item.name + '的时段',
+                    locked: this.busy, onTap: (): void => this.askRemoveAllocation(item) })
+                }
+              }
+            }
+          }.width('100%').padding(12).alignItems(VerticalAlign.Center)
+            .backgroundColor(item.locked === true ? $r('app.color.accent_soft') : $r('app.color.field'))
+            .borderRadius(Ui.controlRadius)
+        }, (item: ScheduledTask): string => `${item.taskId}/${item.name}/${item.start}/${item.end}/${item.locked}`)
       }
-      ForEach($$.plan.scheduled, (item: ScheduledTask) => {
-        Row({ space: 8 }) {
-          Column({ space: 4 }) {
-            Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-            Text(this.dayLabel(item.start) + '  ' + formatTime(item.start) + '–' +
-              (formatDate(item.start) === formatDate(item.end) ? '' : this.dayLabel(item.end) + ' ') + formatTime(item.end))
-              .fontSize(14).fontColor($r('app.color.muted'))
-            Row({ space: 4 }) {
-              if (item.locked === true) {
-                Image($r('app.media.ui_lock')).width(15).height(15).fillColor($r('app.color.accent')).accessibilityLevel('no')
-                Text('已锁定 ·').fontSize(Ui.caption).fontColor($r('app.color.accent'))
-              }
-              Text(item.durationMinutes + ' 分钟').fontSize(Ui.caption).fontColor($r('app.color.muted'))
-            }
-          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          if ($$.canLock && this.canLockPlanItem(item)) {
-            Column() {
-              ActionButton({ label: item.locked === true ? '解锁' : '锁定',
-                hint: (item.locked === true ? '解锁' : '锁定') + item.name + rangeLabel(item.start, item.end),
-                locked: this.busy, onTap: (): void => { this.togglePlanLock(item); } })
-              if (item.end * MINUTE_MS > this.nowMs) {
-                ActionButton({ label: '移出', danger: true, hint: '移出' + item.name + '的时段',
-                  locked: this.busy, onTap: (): void => this.askRemoveAllocation(item) })
-              }
-            }
-          }
-        }.width('100%').padding(12).alignItems(VerticalAlign.Center)
-          .backgroundColor(item.locked === true ? $r('app.color.accent_soft') : $r('app.color.field'))
-          .borderRadius(Ui.controlRadius)
-      }, (item: ScheduledTask): string => `${item.taskId}/${item.name}/${item.start}/${item.end}/${item.locked}`)
       Divider().color($r('app.color.line')).margin({ top: 4, bottom: 4 })
       Row({ space: 8 }) {
         Text('未安排').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
@@ -1758,13 +1815,16 @@ struct Index {
               }
             } else if (this.page === Page.Today) {
               TodayView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
-                onCourses: (): void => { this.openWeek(); this.selectWeekList(RecordKind.Course); },
+                onAiPlan: (): void => this.openWeek(true),
+                onAiTask: (): void => { this.navigate(Page.Tasks); this.newRecord(true); },
+                onAiReview: (): void => this.navigate(Page.Review, true),
+                onCourses: (): void => { this.openWeek(); },
                 onCourse: (course: Course): void => {
-                  this.openWeek(); this.selectWeekList(RecordKind.Course); this.editCourse(course);
+                  this.openWeek(); this.editCourse(course);
                 },
                 onNewTask: (): void => { this.navigate(Page.Tasks); this.newRecord(); },
                 onOpenFocus: (): void => this.navigate(Page.Focus), onReview: (): void => this.navigate(Page.Review),
-                onPlan: (): void => this.openWeek(), onTask: (id: number): void => this.openTask(id),
+                onPlan: (): void => this.openWeek(false, true), onTask: (id: number): void => this.openTask(id),
                 onSelectFocus: (id: number): void => this.prepareFocus(id) })
             } else if (this.page === Page.Tasks) {
               this.tasksPage()
@@ -1772,7 +1832,7 @@ struct Index {
               this.planPage()
             } else if (this.page === Page.Focus) {
               FocusView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
-                selectedTaskId: this.focusTaskId, settings: this.focusSettings,
+                selectedTaskId: this.focusTaskId, settings: this.focusSettings, focusPlans: this.focusPlans,
                 onNewTask: (): void => { this.navigate(Page.Tasks); this.newRecord(); },
                 onSelectTask: (id: number): void => this.prepareFocus(id),
                 onChangeTimer: (settings: FocusTimerSettings): void => { this.changeFocusTimer(settings); },
@@ -1783,9 +1843,12 @@ struct Index {
                   r.pauseFocus(id, Date.now()), ''); },
                 onResume: (id: number): void => { this.updateData('继续专注', (r: PlannerRepository): Promise<void> =>
                   r.resumeFocus(id, Date.now()), ''); },
-                onClear: (id: number): void => this.clearFocus(id) })
+                onSettle: (id: number, remainingMinutes?: number): void => { this.settleFocus(id, remainingMinutes); },
+                onSaveFocusPlan: (plan: FocusPlanState): void => this.saveFocusPlan(plan) })
+            } else if (this.page === Page.AiSettings) {
+              QwenSettings()
             } else {
-              ReviewView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
+              ReviewView({ openAi: this.openAi, snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
                 onTask: (id: number): void => this.openTask(id),
                 onSaveGoal: (minutes: number): void => {
                   this.updateData('保存学习目标', (r: PlannerRepository): Promise<void> => r.saveWeeklyGoal(minutes),
@@ -1812,7 +1875,7 @@ struct Index {
     }.height('100%').width('100%')
       .bindSheet($$this.editorOpen, this.editorSheet(), {
         height: this.kind === RecordKind.Availability ? 348 :
-          this.kind === RecordKind.Task && !this.taskScheduleExpanded ? 552 : SheetSize.LARGE,
+          this.kind === RecordKind.Task && this.editId > 0 && !this.taskScheduleExpanded ? 552 : SheetSize.LARGE,
         showClose: false, dragBar: false, backgroundColor: $r('app.color.surface'),
         onWillDismiss: (action: DismissSheetAction): void => {
           if (!this.busy) {

@@ -1,4 +1,5 @@
-import type { Course, TimeRange } from '../model/PlannerModels';
+import { availableHours } from './FreeTime';
+import type { Course, ScheduledTask, TimeRange } from '../model/PlannerModels';
 import { DAY_MINUTES } from './BeijingTime';
 
 export interface SchoolPeriod {
@@ -44,15 +45,22 @@ export function groupCoursesByName(courses: Course[]): CourseGroup[] {
   return groups;
 }
 
-export interface CoursePlacement {
-  course: Course;
-  start: number;
-  end: number;
+export interface GridPlacement extends TimeRange {
   lane: number;
   laneCount: number;
 }
 
+export interface CoursePlacement extends GridPlacement {
+  course: Course;
+}
+
+export interface StudyPlacement extends GridPlacement {
+  task: ScheduledTask;
+}
+
 export interface TimetableDay {
+  study: StudyPlacement[];
+  freeHours: number[];
   date: number;
   items: CoursePlacement[];
 }
@@ -72,7 +80,8 @@ export function courseSlot(day: number, minuteOfDay: number): TimeRange {
   return { start: day + start, end: day + start + 30 };
 }
 
-export function timetableData(courses: Course[], weekStart: number): TimetableData {
+export function timetableData(courses: Course[], weekStart: number, scheduled: ScheduledTask[] = [],
+  nowMs: number = Date.now()): TimetableData {
   const result: TimetableData = { startHour: 8, endHour: 22, days: [] };
   for (let dayIndex = 0; dayIndex < 7; dayIndex++) {
     const date = weekStart + dayIndex * DAY_MINUTES;
@@ -82,10 +91,20 @@ export function timetableData(courses: Course[], weekStart: number): TimetableDa
       }));
     items.sort((a: CoursePlacement, b: CoursePlacement): number =>
       a.start - b.start || a.end - b.end || a.course.id - b.course.id);
-    let group: CoursePlacement[] = [];
+    const study = scheduled.filter((t: ScheduledTask): boolean => t.start < date + DAY_MINUTES && t.end > date)
+      .map((t: ScheduledTask): StudyPlacement => ({
+        task: t, start: Math.max(t.start, date), end: Math.min(t.end, date + DAY_MINUTES), lane: 0, laneCount: 1
+      })).sort((a: StudyPlacement, b: StudyPlacement): number => a.start - b.start || a.end - b.end);
+    // Share lanes so a new course cannot cover a previously saved study appointment.
+    const blocks: GridPlacement[] = [];
+    for (const item of items) { blocks.push(item); }
+    for (const slot of study) { blocks.push(slot); }
+    blocks.sort((a: GridPlacement, b: GridPlacement): number => a.start - b.start || a.end - b.end);
+    const freeHours = availableHours(date, blocks, nowMs).map((slot: TimeRange): number => (slot.start - date) / 60);
+    let group: GridPlacement[] = [];
     let groupEnd = 0;
     let laneEnds: number[] = [];
-    for (const item of items) {
+    for (const item of blocks) {
       if (item.start >= groupEnd) {
         for (const previous of group) {
           previous.laneCount = laneEnds.length;
@@ -107,7 +126,7 @@ export function timetableData(courses: Course[], weekStart: number): TimetableDa
     for (const previous of group) {
       previous.laneCount = laneEnds.length;
     }
-    result.days.push({ date: date, items: items });
+    result.days.push({ date: date, items: items, study: study, freeHours: freeHours });
   }
   return result;
 }

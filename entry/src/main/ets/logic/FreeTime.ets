@@ -23,12 +23,14 @@ export function weekStudyWindows(week: number): Availability[] {
   return windows;
 }
 
-function scheduledForWeek(snapshot: PlannerSnapshot, week: number): ScheduledTask[] {
-  if (snapshot.plan === null || snapshot.plan.weekStart !== week) {
+export function scheduledForWeek(snapshot: PlannerSnapshot, week: number, plan: PlanResult | null = snapshot.plan,
+  extraTasks: Task[] = []): ScheduledTask[] {
+  if (plan === null || plan.weekStart !== week) {
     return [];
   }
-  return snapshot.plan.scheduled.filter((segment: ScheduledTask): boolean =>
-    snapshot.tasks.some((task: Task): boolean => task.id === segment.taskId && task.completedAt == null));
+  return plan.scheduled.filter((segment: ScheduledTask): boolean =>
+    snapshot.tasks.some((task: Task): boolean => task.id === segment.taskId && task.completedAt == null) ||
+    extraTasks.some((task: Task): boolean => task.id === segment.taskId && task.completedAt == null));
 }
 
 function occupiedTime(snapshot: PlannerSnapshot, week: number): TimeRange[] {
@@ -55,8 +57,11 @@ export function freeStudySlots(snapshot: PlannerSnapshot, week: number, day: num
   if (startOfBeijingWeek(day) !== week || (day - week) % DAY_MINUTES !== 0) {
     return [];
   }
+  return availableHours(day, occupiedTime(snapshot, week), nowMs, showPast);
+}
+
+export function availableHours(day: number, occupied: TimeRange[], nowMs: number, showPast: boolean = false): TimeRange[] {
   const range = studyWindow(day);
-  const occupied = occupiedTime(snapshot, week);
   const slots: TimeRange[] = [];
   for (let start = range.start; start + SLOT_MINUTES <= range.end; start += SLOT_MINUTES) {
     const slot: TimeRange = { start: start, end: start + SLOT_MINUTES };

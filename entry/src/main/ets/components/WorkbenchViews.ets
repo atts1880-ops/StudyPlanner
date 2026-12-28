@@ -1,11 +1,13 @@
-import type { ActiveFocus, Course, FocusSegment, FocusTimerSettings, PlannerSnapshot, ScheduledTask, Task } from '../model/PlannerModels';
+import type { ActiveFocus, Course, FocusPlanState, FocusSegment, FocusStepItem, FocusTimerSettings, PlannerSnapshot, ScheduledTask, Task } from '../model/PlannerModels';
 import { DAY_MINUTES, MINUTE_MS, WEEK_MINUTES, formatDate, formatTime, startOfBeijingWeek } from '../logic/BeijingTime';
-import { DEFAULT_POMODORO_MINUTES, DEFAULT_WEEKLY_GOAL_MINUTES, POMODORO_PRESETS, WEEKLY_GOAL_PRESETS, focusElapsedMs, pomodoroProgress,
-  studyStreakDays, todaySummary, weeklyAnalytics, weeklyReview,
+import { DEFAULT_POMODORO_MINUTES, DEFAULT_WEEKLY_GOAL_MINUTES, WEEKLY_GOAL_PRESETS, focusElapsedMs, pomodoroProgress,
+  studyStreakDays, suggestedRemaining, todaySummary, weeklyAnalytics, weeklyReview,
   weeklyReviewForWeek } from '../logic/Workbench';
 import type { DailyStudyStat, PomodoroProgress, TaskStudyStat, TodaySummary, WeeklyAnalytics,
   WeeklyReview } from '../logic/Workbench';
 import { ActionButton, ChoiceButton, PlannerField, SegmentedTabs, Ui, WeekSwitcher } from './PlannerControls';
+import { QwenPanel } from './QwenPanel';
+import { QwenRequest, weekTotals } from '../data/QwenService';
 import { courseColor } from './CourseTimetable';
 
 function emptySnapshot(): PlannerSnapshot {
@@ -16,6 +18,12 @@ function emptySnapshot(): PlannerSnapshot {
 @Styles function frostedSurface() {
   .width('100%').padding(Ui.pad).borderRadius(Ui.cardRadius).backgroundColor($r('app.color.glass_surface'))
   .backdropBlur(14)
+  .border({ width: 1, color: $r('app.color.glass_border') })
+  .shadow({ radius: 10, color: $r('app.color.shadow'), offsetX: 0, offsetY: 3 })
+}
+
+@Styles function solidCardSurface() {
+  .width('100%').padding(Ui.pad).borderRadius(Ui.cardRadius).backgroundColor($r('app.color.glass_surface'))
   .border({ width: 1, color: $r('app.color.glass_border') })
   .shadow({ radius: 10, color: $r('app.color.shadow'), offsetX: 0, offsetY: 3 })
 }
@@ -95,9 +103,13 @@ interface TodayContent { data: TodaySummary; review: WeeklyReview; streak: numbe
 interface ReviewContent { weekStart: number; data: WeeklyReview; analytics: WeeklyAnalytics; streak: number; }
 interface DialContent { progress: number; complete: boolean; time: string; status: string; detail: string; }
 interface FocusContent { focus: ActiveFocus; elapsedMs: number; pomodoro: PomodoroProgress; }
+interface FocusTaskContent { task: Task; }
 
 @Component
 export struct TodayView {
+  onAiPlan: () => void = (): void => {};
+  onAiTask: () => void = (): void => {};
+  onAiReview: () => void = (): void => {};
   @Prop snapshot: PlannerSnapshot = emptySnapshot();
   @Prop nowMs: number = 0;
   @Prop busy: boolean = false;
@@ -320,9 +332,33 @@ export struct TodayView {
   }
 
   @Builder
+  private aiShortcut(icon: Resource, label: string, action: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 5 }) {
+        Image(icon).width(16).height(16).fillColor($r('app.color.accent')).accessibilityLevel('no')
+        Text(label).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+          .maxFontSize(14).minFontSize(12).maxLines(1).flexShrink(1)
+      }.width('100%').justifyContent(FlexAlign.Center)
+    }.layoutWeight(1).padding(0).borderRadius(Ui.controlRadius).backgroundColor(Color.Transparent)
+      .constraintSize({ minHeight: Ui.touch }).accessibilityText(label).enabled(!this.busy).onClick(action)
+  }
+
+  @Builder
+  private aiShortcuts() {
+    Row() {
+      this.aiShortcut($r('app.media.ui_plan'), 'AI 排程', this.onAiPlan)
+      Divider().vertical(true).height(18).color($r('app.color.line'))
+      this.aiShortcut($r('app.media.ui_task'), 'AI 加任务', this.onAiTask)
+      Divider().vertical(true).height(18).color($r('app.color.line'))
+      this.aiShortcut($r('app.media.ui_review'), 'AI 复盘', this.onAiReview)
+    }.frostedSurface().padding(4)
+  }
+
+  @Builder
   private content($$: TodayContent) {
     Column({ space: Ui.gap }) {
       this.overview({ data: $$.data, review: $$.review, streak: $$.streak })
+      this.aiShortcuts()
       if (this.wide) {
         Row({ space: Ui.gap }) {
           Column({ space: Ui.gap }) {
@@ -361,16 +397,38 @@ export struct FocusView {
   @Prop busy: boolean = false;
   @Prop selectedTaskId: number = 0;
   @Prop settings: FocusTimerSettings = { pomodoroMode: true, pomodoroMinutes: DEFAULT_POMODORO_MINUTES };
+  @Prop focusPlans: FocusPlanState[] = [];
   onSelectTask: (taskId: number) => void = (): void => {};
   onChangeTimer: (settings: FocusTimerSettings) => void = (): void => {};
   onNextRound: (sessionId: number) => void = (): void => {};
   onStart: (taskId: number) => void = (): void => {};
   onPause: (sessionId: number) => void = (): void => {};
   onResume: (sessionId: number) => void = (): void => {};
-  onClear: (sessionId: number) => void = (): void => {};
+  onSettle: (sessionId: number, remainingMinutes?: number) => void = (): void => {};
+  onSaveFocusPlan: (plan: FocusPlanState) => void = (): void => {};
   onNewTask: () => void = (): void => {};
   @State private widthVp: number = 340;
   @State private wide: boolean = false;
+  @State private aiWaiting: boolean = false;
+  @State private aiError: string = '';
+  @State private addingStep: boolean = false;
+  @State private newStepText: string = '';
+  @State private settling: boolean = false;
+  @State private settleSessionId: number = 0;
+  @State private settleRemaining: string = '';
+  @State private settleError: string = '';
+  private qwen: QwenRequest = new QwenRequest();
+  private aiGen: number = 0;
+
+  aboutToDisappear(): void {
+    this.cancelAi();
+  }
+
+  private cancelAi(): void {
+    this.aiGen++;
+    this.qwen.cancel();
+    this.aiWaiting = false;
+  }
 
   private taskName(taskId: number): string {
     const task = this.snapshot.tasks.find((item: Task): boolean => item.id === taskId);
@@ -386,8 +444,51 @@ export struct FocusView {
     return focusElapsedMs(this.snapshot.focusSegments, focus.id, focus.paused ? Number.MAX_SAFE_INTEGER : this.nowMs);
   }
 
+  private todayFocusMs(): number {
+    const nowMinute = Math.floor(this.nowMs / MINUTE_MS);
+    const week = startOfBeijingWeek(nowMinute);
+    const dayStartMs = (week + Math.floor((nowMinute - week) / DAY_MINUTES) * DAY_MINUTES) * MINUTE_MS;
+    const dayEndMs = dayStartMs + DAY_MINUTES * MINUTE_MS;
+    let total = 0;
+    for (const seg of this.snapshot.focusSegments) {
+      const start = Math.max(dayStartMs, seg.startMs);
+      const end = Math.min(Math.min(this.nowMs, dayEndMs), seg.endMs ?? this.nowMs);
+      if (end > start) {
+        total += end - start;
+      }
+    }
+    return total;
+  }
+
   private selectedTask(): Task | undefined {
-    return this.pending().find((task: Task): boolean => task.id === this.selectedTaskId);
+    const list = this.pending();
+    if (this.snapshot.activeFocus !== null) {
+      return list.find((task: Task): boolean => task.id === this.snapshot.activeFocus?.taskId);
+    }
+    const chosen = list.find((task: Task): boolean => task.id === this.selectedTaskId);
+    if (chosen !== undefined) {
+      return chosen;
+    }
+    const summary = todaySummary(this.snapshot, this.nowMs);
+    for (const item of summary.scheduled) {
+      const match = list.find((task: Task): boolean => task.id === item.taskId);
+      if (match !== undefined) {
+        return match;
+      }
+    }
+    return list[0];
+  }
+
+  private taskMinutes(task: Task | undefined): number {
+    if (task === undefined) {
+      return DEFAULT_POMODORO_MINUTES;
+    }
+    const minutes = task.remainingMinutes ?? task.durationMinutes;
+    return Math.max(1, Math.min(1440, minutes));
+  }
+
+  private planFor(taskId: number): FocusPlanState | undefined {
+    return this.focusPlans.find((item: FocusPlanState): boolean => item.taskId === taskId);
   }
 
   private timer(): FocusTimerSettings {
@@ -402,24 +503,117 @@ export struct FocusView {
     return pomodoroProgress(this.elapsed(focus), focus.pomodoroMinutes, focus.roundBaseMs);
   }
 
-  @Builder
-  private modeSelector() {
-    SegmentedTabs({ labels: ['番茄钟', '自由计时'], selectedIndex: this.timer().pomodoroMode ? 0 : 1,
-      locked: this.timerLocked(),
-      onSelect: (index: number): void => {
-        if (!this.timerLocked()) {
-          this.onChangeTimer({ pomodoroMode: index === 0, pomodoroMinutes: this.timer().pomodoroMinutes });
-        }
-      } }).constraintSize({ maxWidth: 330 })
+  private async generateSteps(task: Task): Promise<void> {
+    if (this.aiWaiting || this.busy) {
+      return;
+    }
+    this.aiWaiting = true;
+    this.aiError = '';
+    const current = ++this.aiGen;
+    const remaining = this.taskMinutes(task);
+    try {
+      const draft = await this.qwen.focusPlan(task.name, remaining, remaining);
+      if (current !== this.aiGen) {
+        return;
+      }
+      const steps: FocusStepItem[] = draft.steps.map((text: string, index: number): FocusStepItem => ({
+        id: index + 1,
+        text: text,
+        done: false
+      }));
+      this.onSaveFocusPlan({ taskId: task.id, encouragement: draft.encouragement, steps: steps });
+    } catch (error) {
+      if (current === this.aiGen) {
+        this.aiError = (error as Error).message || '未能生成专注步骤，请检查 AI 配置后重试。';
+      }
+    } finally {
+      if (current === this.aiGen) {
+        this.aiWaiting = false;
+      }
+    }
+  }
+
+  private toggleStep(taskId: number, stepId: number): void {
+    const plan = this.planFor(taskId);
+    if (plan === undefined) {
+      return;
+    }
+    const nextSteps = plan.steps.map((step: FocusStepItem): FocusStepItem =>
+      step.id === stepId ? { id: step.id, text: step.text, done: !step.done } : step);
+    this.onSaveFocusPlan({ taskId: taskId, encouragement: plan.encouragement, steps: nextSteps });
+  }
+
+  private addManualStep(taskId: number): void {
+    const text = this.newStepText.trim();
+    if (text === '') {
+      return;
+    }
+    const current = this.planFor(taskId);
+    const existing = current?.steps ?? [];
+    if (existing.length >= 8) {
+      this.aiError = '最多添加 8 个步骤，保持轻巧更容易完成。';
+      return;
+    }
+    let maxId = 0;
+    for (const step of existing) {
+      if (step.id > maxId) {
+        maxId = step.id;
+      }
+    }
+    const nextSteps = existing.concat([{ id: maxId + 1, text: text.slice(0, 48), done: false }]);
+    this.onSaveFocusPlan({ taskId: taskId, encouragement: current?.encouragement ?? '', steps: nextSteps });
+    this.newStepText = '';
+    this.addingStep = false;
+    this.aiError = '';
+  }
+
+  private openSettlement(focus: ActiveFocus, elapsedMs: number): void {
+    const suggested = suggestedRemaining(focus.initialRemaining, elapsedMs);
+    this.settleSessionId = focus.id;
+    this.settleRemaining = String(Math.max(1, suggested));
+    this.settleError = '';
+    this.settling = true;
+  }
+
+  private submitProgress(focusId: number): void {
+    const raw = this.settleRemaining.trim();
+    if (!/^\d+$/.test(raw)) {
+      this.settleError = '请输入 1～1440 的整数分钟，或直接点「标记任务已完成」。';
+      return;
+    }
+    const value = Number(raw);
+    if (value < 1 || value > 1440) {
+      this.settleError = '剩余耗时需在 1～1440 分钟之间。';
+      return;
+    }
+    this.settling = false;
+    this.settleError = '';
+    this.onSettle(focusId, value);
   }
 
   @Builder
-  private presets() {
-    SegmentedTabs({ labels: POMODORO_PRESETS.map((minutes: number): string => minutes + ' 分钟'), compact: true,
-      selectedIndex: POMODORO_PRESETS.indexOf(this.timer().pomodoroMinutes), locked: this.timerLocked(),
+  private topBadge(rightText: string) {
+    Row({ space: 8 }) {
+      Text(this.todayFocusMs() > 0 ? '今日已专注 ' + elapsedLabel(this.todayFocusMs()) : '今日专注刚起步')
+        .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 }).borderRadius(12)
+        .backgroundColor($r('app.color.accent_soft'))
+      Blank()
+      if (rightText !== '') {
+        Text(rightText).fontSize(12).fontColor($r('app.color.muted'))
+      }
+    }.width('100%').alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private modeSelector() {
+    SegmentedTabs({ labels: ['任务倒计时', '自由计时'], selectedIndex: this.timer().pomodoroMode ? 0 : 1,
+      locked: this.timerLocked(),
       onSelect: (index: number): void => {
         if (!this.timerLocked()) {
-          this.onChangeTimer({ pomodoroMode: true, pomodoroMinutes: POMODORO_PRESETS[index] });
+          const minutes = this.snapshot.activeFocus !== null ?
+            this.snapshot.activeFocus.initialRemaining : this.taskMinutes(this.selectedTask());
+          this.onChangeTimer({ pomodoroMode: index === 0, pomodoroMinutes: minutes });
         }
       } }).constraintSize({ maxWidth: 330 })
   }
@@ -429,9 +623,9 @@ export struct FocusView {
       return focus.paused ? '已暂停' : '自由专注中';
     }
     if (pomodoro.completed) {
-      return '本轮番茄已完成';
+      return '预计时长已完成';
     }
-    return (focus.paused ? '已暂停 · ' : '专注中 · ') + '第 ' + focus.roundIndex + ' 轮';
+    return focus.paused ? '已暂停' : '专注倒计时';
   }
 
   private ringProgress(pomodoro: PomodoroProgress, elapsedMs: number): number {
@@ -445,7 +639,7 @@ export struct FocusView {
   // Limit the dial to the available column on split screens as well as small phones.
   private diameter(): number {
     const panel = this.wide && !this.snapshot.activeFocus ? (this.widthVp - Ui.gap) / 2 : this.widthVp;
-    const limit = this.snapshot.activeFocus ? (this.wide ? 304 : 252) : (this.wide ? 242 : 194);
+    const limit = this.snapshot.activeFocus ? (this.wide ? 276 : 232) : (this.wide ? 232 : 188);
     return Math.max(1, Math.min(limit, panel - 2 * Ui.pad - 8));
   }
 
@@ -461,7 +655,7 @@ export struct FocusView {
         Text($$.status).fontSize(Ui.caption).fontWeight(FontWeight.Medium)
           .fontColor($$.complete ? $r('app.color.success') : $r('app.color.muted')).textAlign(TextAlign.Center)
         Text($$.time).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-          .maxFontSize(this.timer().pomodoroMode ? 52 : 40).minFontSize(16).maxLines(1)
+          .maxFontSize($$.time.length > 5 ? 36 : 50).minFontSize(16).maxLines(1)
           .width('100%').textAlign(TextAlign.Center).fontFeature('"tnum" 1')
         if ($$.detail !== '') {
           Text($$.detail).fontSize(Ui.caption).fontColor($r('app.color.muted')).textAlign(TextAlign.Center)
@@ -471,71 +665,207 @@ export struct FocusView {
       .accessibilityText($$.status + '，' + (this.timer().pomodoroMode ? '番茄钟剩余 ' : '已学习 ') + $$.time + '，' + $$.detail)
   }
 
+  private doneStepsCount(plan: FocusPlanState | undefined): number {
+    if (plan === undefined) {
+      return 0;
+    }
+    return plan.steps.filter((step: FocusStepItem): boolean => step.done).length;
+  }
+
+  @Builder
+  private stepsCard($$: FocusTaskContent) {
+    Column({ space: 10 }) {
+      Row({ space: 6 }) {
+        Image($r('app.media.ui_task')).width(17).height(17).fillColor($r('app.color.accent')).accessibilityLevel('no')
+        Text('本轮专注步骤').fontSize(Ui.body).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        if ((this.planFor($$.task.id)?.steps.length ?? 0) > 0) {
+          Text(this.doneStepsCount(this.planFor($$.task.id)) + '/' + (this.planFor($$.task.id)?.steps.length ?? 0))
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.success'))
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 }).borderRadius(10)
+            .backgroundColor($r('app.color.scheduled_surface'))
+        }
+        Blank()
+        if (!this.aiWaiting) {
+          ActionButton({ label: (this.planFor($$.task.id)?.steps.length ?? 0) > 0 ? '重新拆解' : 'AI 拆解',
+            primary: (this.planFor($$.task.id)?.steps.length ?? 0) === 0, locked: this.busy,
+            onTap: (): void => { this.generateSteps($$.task); } })
+        }
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      if (this.aiWaiting) {
+        Row({ space: 8 }) {
+          LoadingProgress().width(20).height(20).color($r('app.color.accent'))
+          Text('正在为你拆解本轮微步骤…').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+          Blank()
+          ActionButton({ label: '取消', onTap: (): void => this.cancelAi() })
+        }.width('100%').alignItems(VerticalAlign.Center)
+      }
+
+      if (this.aiError !== '') {
+        Text(this.aiError).fontSize(Ui.caption).fontColor($r('app.color.danger'))
+      }
+
+      if ((this.planFor($$.task.id)?.encouragement ?? '') !== '') {
+        Row({ space: 8 }) {
+          Row().width(3).height(18).borderRadius(2).backgroundColor($r('app.color.success'))
+          Text(this.planFor($$.task.id)?.encouragement ?? '')
+            .fontSize(13).fontWeight(FontWeight.Medium).lineHeight(20)
+            .fontColor($r('app.color.success')).layoutWeight(1)
+        }.width('100%').padding({ left: 10, right: 12, top: 8, bottom: 8 })
+          .backgroundColor($r('app.color.scheduled_surface')).borderRadius(Ui.controlRadius)
+          .alignItems(VerticalAlign.Center)
+      }
+
+      if ((this.planFor($$.task.id)?.steps.length ?? 0) > 0) {
+        Column({ space: 6 }) {
+          ForEach(this.planFor($$.task.id)?.steps ?? [], (step: FocusStepItem) => {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 10 }) {
+                Row() {
+                  if (step.done) {
+                    Text('✓').fontSize(13).fontWeight(FontWeight.Bold).fontColor($r('app.color.on_accent'))
+                  }
+                }.width(22).height(22).borderRadius(6).justifyContent(FlexAlign.Center)
+                  .backgroundColor(step.done ? $r('app.color.success') : $r('app.color.surface'))
+                  .border({ width: 1.5, color: step.done ? $r('app.color.success') : $r('app.color.line') })
+                Text(step.text).fontSize(14).lineHeight(20).layoutWeight(1).textAlign(TextAlign.Start)
+                  .fontColor(step.done ? $r('app.color.muted') : $r('app.color.ink'))
+                  .decoration({ type: step.done ? TextDecorationType.LineThrough : TextDecorationType.None })
+              }.width('100%').padding({ left: 10, right: 10, top: 9, bottom: 9 }).alignItems(VerticalAlign.Center)
+            }.width('100%').padding(0).borderRadius(Ui.controlRadius)
+              .backgroundColor(step.done ? $r('app.color.field') : $r('app.color.accent_soft'))
+              .accessibilityText((step.done ? '已完成，' : '未完成，') + step.text + '，点击切换')
+              .enabled(!this.busy).onClick((): void => this.toggleStep($$.task.id, step.id))
+          }, (step: FocusStepItem): string => $$.task.id + '/' + step.id + '/' + step.done + '/' + step.text)
+        }.width('100%')
+      } else if (!this.aiWaiting) {
+        Text('点「AI 拆解」，把「' + $$.task.name + '」拆成这轮能立刻动手的 3～4 个小步。')
+          .fontSize(Ui.caption).lineHeight(20).fontColor($r('app.color.muted'))
+      }
+
+      if (this.addingStep) {
+        Row({ space: 8 }) {
+          TextInput({ text: this.newStepText, placeholder: '输入一步具体行动' })
+            .maxLength(48).fontSize(14).height(42).layoutWeight(1)
+            .fontColor($r('app.color.ink')).placeholderColor($r('app.color.muted'))
+            .backgroundColor($r('app.color.field')).borderRadius(Ui.controlRadius)
+            .onChange((value: string): void => { this.newStepText = value; })
+            .onSubmit((): void => this.addManualStep($$.task.id))
+          ActionButton({ label: '添加', primary: true, locked: !this.newStepText.trim(),
+            onTap: (): void => this.addManualStep($$.task.id) })
+          ActionButton({ label: '取消', subdued: true,
+            onTap: (): void => { this.addingStep = false; this.newStepText = ''; } })
+        }.width('100%')
+      } else {
+        ActionButton({ label: '手动加一步', showIcon: true, subdued: true, locked: this.busy,
+          onTap: (): void => { this.addingStep = true; } })
+      }
+    }.alignItems(HorizontalAlign.Start).solidCardSurface()
+  }
+
+  @Builder
+  private settlementBox($$: FocusContent) {
+    Column({ space: 12 }) {
+      Row() {
+        Text('结束本次专注').fontSize(Ui.body).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
+        ActionButton({ label: '继续专注', subdued: true, locked: this.busy,
+          onTap: (): void => { this.settling = false; } })
+      }.width('100%')
+      Text('辛苦啦！本次专注了 ' + elapsedLabel($$.elapsedMs) +
+        ((this.planFor($$.focus.taskId)?.steps.length ?? 0) > 0 ?
+          '，完成了 ' + this.doneStepsCount(this.planFor($$.focus.taskId)) + '/' +
+            (this.planFor($$.focus.taskId)?.steps.length ?? 0) + ' 个小步骤' : '') + '。')
+        .fontSize(14).lineHeight(21).fontColor($r('app.color.success')).width('100%')
+        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .backgroundColor($r('app.color.scheduled_surface')).borderRadius(Ui.controlRadius)
+      PlannerField({ label: '更新任务剩余耗时（分钟）', value: this.settleRemaining,
+        hint: '系统建议 ' + Math.max(1, suggestedRemaining($$.focus.initialRemaining, $$.elapsedMs)) + ' 分钟',
+        error: this.settleError, numeric: true, locked: this.busy,
+        onValueChange: (value: string): void => { this.settleRemaining = value; this.settleError = ''; } })
+      Column({ space: 8 }) {
+        Button('标记任务已完成', { type: ButtonType.Normal })
+          .fontSize(Ui.body).fontWeight(FontWeight.Bold).fontColor($r('app.color.on_accent'))
+          .backgroundColor($r('app.color.success')).borderRadius(Ui.controlRadius)
+          .constraintSize({ minHeight: 48 }).width('100%').enabled(!this.busy)
+          .onClick((): void => {
+            this.settling = false;
+            this.onSettle($$.focus.id, 0);
+          })
+        Button('保存剩余耗时并结束', { type: ButtonType.Normal })
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+          .backgroundColor($r('app.color.accent_soft')).borderRadius(Ui.controlRadius)
+          .constraintSize({ minHeight: 46 }).width('100%').enabled(!this.busy)
+          .onClick((): void => this.submitProgress($$.focus.id))
+      }.width('100%')
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+      .backgroundColor($r('app.color.surface')).borderRadius(Ui.controlRadius)
+      .border({ width: 1, color: $r('app.color.line') })
+  }
+
   @Builder
   private active($$: FocusContent) {
-    Column({ space: 18 }) {
+    Column({ space: 16 }) {
+      this.topBadge('预计 ' + $$.focus.initialRemaining + ' 分钟')
       this.modeSelector()
-      Column({ space: 4 }) {
-        Text(this.taskName($$.focus.taskId)).fontSize(Ui.title).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
-        Text('预计 ' + $$.focus.initialRemaining + ' 分钟').fontSize(Ui.caption).fontColor($r('app.color.muted'))
-      }.width('100%')
+      Text(this.taskName($$.focus.taskId)).fontSize(Ui.title).fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
       this.dial({ progress: this.ringProgress($$.pomodoro, $$.elapsedMs),
         complete: this.timer().pomodoroMode && $$.pomodoro.completed,
         time: this.timer().pomodoroMode ? countdownLabel($$.pomodoro.remainingMs) : timerLabel($$.elapsedMs),
         status: this.activeStatusText($$.focus, $$.pomodoro),
         detail: this.timer().pomodoroMode ? '已专注 ' + elapsedLabel($$.elapsedMs) : '' })
-      if (this.timer().pomodoroMode) {
-        this.presets()
-        if (!$$.focus.paused) {
-          Text('暂停后可切换时长').fontSize(Ui.caption).fontColor($r('app.color.muted'))
-        }
+      if (this.settling && this.settleSessionId === $$.focus.id) {
+        this.settlementBox($$)
+      } else {
+        Column({ space: 8 }) {
+          if (this.timer().pomodoroMode && $$.pomodoro.completed) {
+            ChoiceButton({ label: '延长一轮 · ' + this.timer().pomodoroMinutes + ' 分钟', primary: true, locked: this.busy,
+              onTap: (): void => this.onNextRound($$.focus.id) })
+          }
+          Row({ space: 10 }) {
+            ChoiceButton({ label: $$.focus.paused ? '继续专注' : '暂停专注',
+              primary: !(this.timer().pomodoroMode && $$.pomodoro.completed), locked: this.busy, onTap: (): void => {
+                if ($$.focus.paused) { this.onResume($$.focus.id); } else { this.onPause($$.focus.id); }
+              } }).layoutWeight(1)
+            ChoiceButton({ label: '结束专注', locked: this.busy,
+              onTap: (): void => this.openSettlement($$.focus, $$.elapsedMs) }).layoutWeight(1)
+          }.width('100%')
+        }.width('100%').constraintSize({ maxWidth: 330 })
       }
-      Column({ space: 8 }) {
-        if (this.timer().pomodoroMode && $$.pomodoro.completed) {
-          ChoiceButton({ label: '再来一轮 · ' + this.timer().pomodoroMinutes + ' 分钟', primary: true, locked: this.busy,
-            onTap: (): void => this.onNextRound($$.focus.id) })
-        }
-        Row({ space: 10 }) {
-          ChoiceButton({ label: $$.focus.paused ? '继续专注' : '暂停专注',
-            primary: !(this.timer().pomodoroMode && $$.pomodoro.completed), locked: this.busy, onTap: (): void => {
-              if ($$.focus.paused) { this.onResume($$.focus.id); } else { this.onPause($$.focus.id); }
-            } }).layoutWeight(1)
-          ChoiceButton({ label: '清空', locked: this.busy,
-            onTap: (): void => this.onClear($$.focus.id) }).layoutWeight(1)
-        }.width('100%')
-      }.width('100%').constraintSize({ maxWidth: 330 })
-    }.alignItems(HorizontalAlign.Center).frostedSurface()
+    }.alignItems(HorizontalAlign.Center).solidCardSurface()
   }
 
   @Builder
   private readyDial() {
-    Column({ space: 16 }) {
+    Column({ space: 14 }) {
+      this.topBadge(this.selectedTask() !== undefined ?
+        '需用时 ' + this.taskMinutes(this.selectedTask()) + ' 分钟' : '')
       this.modeSelector()
-      Text(this.selectedTask()?.name ?? '请先选择学习任务').fontSize(Ui.body).fontWeight(FontWeight.Medium)
+      Text(this.selectedTask()?.name ?? '请先添加学习任务').fontSize(Ui.title).fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.ink')).textAlign(TextAlign.Center)
       this.dial({ progress: 0, complete: false,
-        time: this.timer().pomodoroMode ? countdownLabel(this.timer().pomodoroMinutes * MINUTE_MS) : timerLabel(0),
-        status: '未开始', detail: '' })
-      if (this.timer().pomodoroMode) {
-        this.presets()
-      }
-      Column() {
-        ChoiceButton({ label: '开始', primary: true, locked: this.busy || this.selectedTask() === undefined,
-          onTap: (): void => {
-            const selected = this.selectedTask();
-            if (selected !== undefined) {
-              this.onStart(selected.id);
-            }
-          } })
-      }.width('100%').constraintSize({ maxWidth: 220 })
-    }.alignItems(HorizontalAlign.Center).frostedSurface()
+        time: this.timer().pomodoroMode ?
+          countdownLabel(this.taskMinutes(this.selectedTask()) * MINUTE_MS) : timerLabel(0),
+        status: this.selectedTask() !== undefined ? '预计完成所需时间' : '未选任务', detail: '' })
+      Button('开始专注', { type: ButtonType.Normal })
+        .fontSize(Ui.body).fontWeight(FontWeight.Bold)
+        .fontColor(this.selectedTask() !== undefined ? $r('app.color.on_accent') : $r('app.color.muted'))
+        .backgroundColor(this.selectedTask() !== undefined ? $r('app.color.accent') : $r('app.color.field'))
+        .borderRadius(Ui.controlRadius).constraintSize({ minHeight: 48, maxWidth: 240 }).width('100%')
+        .enabled(!this.busy && this.selectedTask() !== undefined)
+        .onClick((): void => {
+          const selected = this.selectedTask();
+          if (selected !== undefined) {
+            this.onStart(selected.id);
+          }
+        })
+    }.alignItems(HorizontalAlign.Center).solidCardSurface()
   }
 
   @Builder
   private taskList() {
     Column({ space: Ui.gap }) {
-      Text('选择学习任务').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+      Text('切换学习任务').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
       if (this.pending().length === 0) {
         Text('暂无待完成任务').fontSize(14).fontColor($r('app.color.muted'))
         ActionButton({ label: '新增任务', showIcon: true, locked: this.busy, onTap: this.onNewTask })
@@ -547,18 +877,23 @@ export struct FocusView {
         Row({ space: 10 }) {
           Column({ space: 4 }) {
             Text(task.name).fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-            Text(formatDate(task.deadline) + ' 截止').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+            Text(formatDate(task.deadline) + ' 截止 · 剩 ' + (task.remainingMinutes ?? task.durationMinutes) + ' 分钟')
+              .fontSize(Ui.caption).fontColor($r('app.color.muted'))
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          Button(this.selectedTaskId === task.id ? '已选' : '选择', { type: ButtonType.Normal })
+          Button(this.selectedTask()?.id === task.id ? '已选' : '选择', { type: ButtonType.Normal })
             .fontSize(14).fontWeight(FontWeight.Medium)
             .borderRadius(Ui.controlRadius).constraintSize({ minHeight: Ui.touch })
-            .backgroundColor(this.selectedTaskId === task.id ? $r('app.color.accent_soft') : $r('app.color.field'))
+            .backgroundColor(this.selectedTask()?.id === task.id ? $r('app.color.accent_soft') : $r('app.color.field'))
             .fontColor($r('app.color.accent'))
-            .accessibilityText((this.selectedTaskId === task.id ? '已选择，' : '选择，') + task.name)
-            .enabled(!this.busy).onClick((): void => this.onSelectTask(task.id))
+            .accessibilityText((this.selectedTask()?.id === task.id ? '已选择，' : '选择，') + task.name)
+            .enabled(!this.busy).onClick((): void => {
+              this.aiError = '';
+              this.addingStep = false;
+              this.onSelectTask(task.id);
+            })
         }.width('100%')
       }, taskKey)
-    }.alignItems(HorizontalAlign.Start).frostedSurface()
+    }.alignItems(HorizontalAlign.Start).solidCardSurface()
   }
 
   build() {
@@ -569,13 +904,24 @@ export struct FocusView {
           elapsedMs: this.elapsed(this.snapshot.activeFocus),
           pomodoro: this.pomodoroState(this.snapshot.activeFocus)
         })
+        if (this.selectedTask() !== undefined) {
+          this.stepsCard({ task: this.selectedTask() as Task })
+        }
       } else if (this.wide) {
         Row({ space: Ui.gap }) {
-          Column() { this.readyDial() }.layoutWeight(1)
+          Column({ space: Ui.gap }) {
+            this.readyDial()
+            if (this.selectedTask() !== undefined) {
+              this.stepsCard({ task: this.selectedTask() as Task })
+            }
+          }.layoutWeight(1)
           Column() { this.taskList() }.layoutWeight(1)
         }.width('100%').alignItems(VerticalAlign.Top)
       } else {
         this.readyDial()
+        if (this.selectedTask() !== undefined) {
+          this.stepsCard({ task: this.selectedTask() as Task })
+        }
         this.taskList()
       }
     }.width('100%').onAreaChange((_old: Area, area: Area): void => {
@@ -588,14 +934,15 @@ export struct FocusView {
   }
 }
 
-enum ReviewGroup { None, Completed, Time, Late, Overdue }
+enum ReviewGroup { None, Completed, Incomplete }
 
 interface ReviewMetric { title: string; value: string; group: ReviewGroup; }
-interface ReviewTasks { items: Task[]; }
+interface ReviewTasks { items: Task[]; emptyText: string; }
 interface ReviewSegments { items: FocusSegment[]; emptyText: string; }
 
 @Component
 export struct ReviewView {
+  @Prop openAi: boolean = false;
   @Prop snapshot: PlannerSnapshot = emptySnapshot();
   @Prop nowMs: number = 0;
   @Prop busy: boolean = false;
@@ -657,6 +1004,14 @@ export struct ReviewView {
     return live?.name ?? archived?.name ?? '已删除的任务';
   }
 
+  private incompleteTasks(weekStart: number): Task[] {
+    const weekEnd = weekStart + WEEK_MINUTES;
+    return this.snapshot.tasks
+      .filter((task: Task): boolean =>
+        task.completedAt == null && task.deadline >= weekStart && task.deadline < weekEnd)
+      .sort((a: Task, b: Task): number => a.deadline - b.deadline || b.priority - a.priority || a.id - b.id);
+  }
+
   @Builder
   private summaryButton($$: ReviewMetric) {
     Button({ type: ButtonType.Normal }) {
@@ -664,7 +1019,7 @@ export struct ReviewView {
         Text($$.title).fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           .layoutWeight(1).textAlign(TextAlign.Start)
         Text($$.value).fontSize(16).fontWeight(FontWeight.Bold)
-          .fontColor($$.group === ReviewGroup.Overdue || $$.group === ReviewGroup.Late ?
+          .fontColor($$.group === ReviewGroup.Incomplete ?
             $r('app.color.warning') : $r('app.color.accent'))
         Image($r('app.media.ui_next')).width(16).height(16).fillColor($r('app.color.muted'))
           .rotate({ angle: this.openGroup === $$.group ? 90 : 0 }).accessibilityLevel('no')
@@ -680,15 +1035,17 @@ export struct ReviewView {
   @Builder
   private taskDetails($$: ReviewTasks) {
     if ($$.items.length === 0) {
-      Text('该周没有符合条件的任务。').fontSize(14).fontColor($r('app.color.muted'))
+      Text($$.emptyText).fontSize(14).fontColor($r('app.color.muted')).padding({ left: 6, top: 4, bottom: 4 })
     }
     ForEach($$.items, (task: Task) => {
       Row({ space: 8 }) {
         Column({ space: 4 }) {
           Text(task.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
           Text(formatDate(task.deadline) + ' 截止' + (task.completedAt != null ?
-            ' · ' + dateTime(Math.floor(task.completedAt / MINUTE_MS)) + ' 完成' : ''))
-            .fontSize(14).fontColor($r('app.color.muted'))
+            ' · ' + dateTime(Math.floor(task.completedAt / MINUTE_MS)) + ' 完成' :
+            (task.deadline * MINUTE_MS <= this.nowMs ? ' · 已超期' : '')))
+            .fontSize(14).fontColor(task.completedAt == null && task.deadline * MINUTE_MS <= this.nowMs ?
+              $r('app.color.warning') : $r('app.color.muted'))
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         if (this.liveTask(task.id)) {
           ActionButton({ label: '查看', hint: '查看任务：' + task.name, locked: this.busy,
@@ -853,27 +1210,21 @@ export struct ReviewView {
       Text('复盘明细').fontSize(Ui.title).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
         .margin({ bottom: 4 })
       this.summaryButton({
-        title: this.weekOffset === 0 ? '本周完成的任务' : '该周完成的任务',
+        title: '已完成',
         value: $$.data.completed.length + ' 项',
         group: ReviewGroup.Completed
       })
       if (this.openGroup === ReviewGroup.Completed) {
-        this.taskDetails({ items: $$.data.completed })
+        this.taskDetails({ items: $$.data.completed, emptyText: '该周暂无已完成任务。' })
       }
       Divider().color($r('app.color.line'))
-      this.summaryButton({ title: '实际学习时间', value: elapsedLabel($$.data.totalMs), group: ReviewGroup.Time })
-      if (this.openGroup === ReviewGroup.Time) {
-        this.segmentDetails({ items: $$.data.segments, emptyText: '该周暂无专注记录' })
-      }
-      Divider().color($r('app.color.line'))
-      this.summaryButton({ title: '到期后完成', value: $$.data.lateCompleted.length + ' 项', group: ReviewGroup.Late })
-      if (this.openGroup === ReviewGroup.Late) {
-        this.taskDetails({ items: $$.data.lateCompleted })
-      }
-      Divider().color($r('app.color.line'))
-      this.summaryButton({ title: '已到期未完成', value: $$.data.overdue.length + ' 项', group: ReviewGroup.Overdue })
-      if (this.openGroup === ReviewGroup.Overdue) {
-        this.taskDetails({ items: $$.data.overdue })
+      this.summaryButton({
+        title: '未完成',
+        value: this.incompleteTasks($$.weekStart).length + ' 项',
+        group: ReviewGroup.Incomplete
+      })
+      if (this.openGroup === ReviewGroup.Incomplete) {
+        this.taskDetails({ items: this.incompleteTasks($$.weekStart), emptyText: '该周暂无未完成任务。' })
       }
     }.alignItems(HorizontalAlign.Start).frostedSurface()
   }
@@ -886,6 +1237,9 @@ export struct ReviewView {
         onMove: (delta: number): void => this.moveReviewWeek(delta),
         onToday: (): void => this.moveReviewWeek(-this.weekOffset) })
       this.goalAndStreakCard({ weekStart: $$.weekStart, data: $$.data, analytics: $$.analytics, streak: $$.streak })
+      QwenPanel({ reviewMode: true, initiallyExpanded: this.openAi, locked: this.busy, weekStart: $$.weekStart,
+        totals: weekTotals($$.weekStart, Math.floor(this.nowMs / MINUTE_MS), this.goalMinutes(),
+          $$.streak, $$.data, $$.analytics) })
       if (this.wide) {
         Row({ space: Ui.gap }) {
           Column({ space: Ui.gap }) {

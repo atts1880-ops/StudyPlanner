@@ -63,6 +63,18 @@ export interface FocusSegment {
   endMs: number | null;
 }
 
+export interface FocusStepItem {
+  id: number;
+  text: string;
+  done: boolean;
+}
+
+export interface FocusPlanState {
+  taskId: number;
+  encouragement: string;
+  steps: FocusStepItem[];
+}
+
 export interface ScheduledTask extends TimeRange {
   taskId: number;
   name: string;
