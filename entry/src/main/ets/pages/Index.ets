@@ -32,21 +32,15 @@ enum Page { Today, Tasks, Week, Focus, Review, AiSettings }
 const REMINDER_LEADS: number[] = [0, 60, 1440];
 const TASK_PRIORITIES: Priority[] = [Priority.Low, Priority.Normal, Priority.High];
 const REPEAT_PATTERNS: CourseRepeat[] = [CourseRepeat.Every, CourseRepeat.Odd, CourseRepeat.Even];
-const PAGE_TITLES: string[] = ['今日概览', '学习任务', '周课表', '专注计时', '学习复盘', 'AI 配置'];
+const PAGE_TITLES: string[] = ['今日概览', '学习任务', '周课表', '专注伴学', '学习复盘', 'AI 配置'];
 enum MenuDestination { Today, Tasks, Plan, Focus, Review, AiSettings }
 interface MenuItem { label: string; destination: MenuDestination; icon: Resource; }
-const STUDY_MENU: MenuItem[] = [
-  { label: '今日概览', destination: MenuDestination.Today, icon: $r('app.media.ui_today') },
-  { label: '学习任务', destination: MenuDestination.Tasks, icon: $r('app.media.ui_task') },
-  { label: '周课表', destination: MenuDestination.Plan, icon: $r('app.media.ui_course') }
-];
-const FOCUS_MENU: MenuItem[] = [
-  { label: '专注计时', destination: MenuDestination.Focus, icon: $r('app.media.ui_focus') },
-  { label: '学习复盘', destination: MenuDestination.Review, icon: $r('app.media.ui_review') }
-];
-
-const SETTINGS_MENU: MenuItem[] = [
-  { label: 'AI 配置', destination: MenuDestination.AiSettings, icon: $r('app.media.ui_lock') }
+const DOCK_ITEMS: MenuItem[] = [
+  { label: '今日', destination: MenuDestination.Today, icon: $r('app.media.ui_today') },
+  { label: '任务', destination: MenuDestination.Tasks, icon: $r('app.media.ui_task') },
+  { label: '课表', destination: MenuDestination.Plan, icon: $r('app.media.ui_course') },
+  { label: '专注', destination: MenuDestination.Focus, icon: $r('app.media.ui_focus') },
+  { label: '复盘', destination: MenuDestination.Review, icon: $r('app.media.ui_review') }
 ];
 
 function emptySnapshot(): PlannerSnapshot {
@@ -1030,19 +1024,36 @@ struct Index {
       `${item.priority}/${item.category}/${item.completedAt}/${this.activeTask(item.id)}`;
   }
 
+  private showDock(): boolean {
+    return this.ready && this.page !== Page.AiSettings && !(this.page === Page.Tasks && this.detailId > 0);
+  }
+
   @Builder
   private header() {
     Row() {
-      Row({ space: 6 }) {
-        if (this.page === Page.Tasks && this.detailId > 0) {
-          ActionButton({ icon: $r('app.media.ui_next'), angle: 180, hint: '返回任务列表', locked: this.busy,
-            onTap: (): void => { this.detailId = 0; this.scroller.scrollEdge(Edge.Top); } })
-        } else {
-          ActionButton({ icon: $r('app.media.ui_menu'), hint: '打开功能菜单', locked: this.busy,
-            onTap: (): void => { this.drawerOpen = true; } })
+      Row({ space: 8 }) {
+        if ((this.page === Page.Tasks && this.detailId > 0) || this.page === Page.AiSettings) {
+          ActionButton({ icon: $r('app.media.ui_next'), angle: 180, hint: '返回', locked: this.busy,
+            onTap: (): void => {
+              if (this.page === Page.AiSettings) {
+                this.navigate(Page.Today);
+              } else {
+                this.detailId = 0;
+                this.scroller.scrollEdge(Edge.Top);
+              }
+            } })
         }
-        Text(this.pageTitle()).fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor($r('app.color.ink')).layoutWeight(1)
+        if (this.page === Page.Today) {
+          Row({ space: 8 }) {
+            Text('学程').fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+            Text('学习规划').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 }).borderRadius(10)
+              .backgroundColor($r('app.color.accent_soft'))
+          }.layoutWeight(1).alignItems(VerticalAlign.Center)
+        } else {
+          Text(this.pageTitle()).fontSize(21).fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.ink')).layoutWeight(1)
+        }
         if (this.page === Page.Tasks && this.detailId === 0) {
           ActionButton({ label: '添加', hint: '添加学习任务', showIcon: true, primary: true,
             locked: this.busy || !this.ready, onTap: (): void => this.newRecord() })
@@ -1051,13 +1062,43 @@ struct Index {
             locked: this.busy || !this.ready,
             onTap: (): void => this.createCourseAt({ start: this.week + 8 * 60, end: this.week + 9 * 60 + 45 }) })
         } else if (this.page === Page.Today) {
-          Text('学程').fontSize(Ui.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.accent'))
+          ActionButton({ label: 'AI 配置', icon: $r('app.media.ui_lock'), showIcon: true, hint: '打开 AI 配置',
+            locked: this.busy, onTap: (): void => this.selectMenu(MenuDestination.AiSettings) })
+        } else if (this.page === Page.Focus || this.page === Page.Review) {
+          ActionButton({ icon: $r('app.media.ui_lock'), hint: '打开 AI 配置',
+            locked: this.busy, onTap: (): void => this.selectMenu(MenuDestination.AiSettings) })
         }
       }.width('100%').constraintSize({ maxWidth: Ui.contentWidth })
-        .padding({ top: 8, bottom: 8, left: 8, right: Ui.pad })
+        .padding({ top: 8, bottom: 8, left: Ui.pad, right: Ui.pad })
     }.width('100%').justifyContent(FlexAlign.Center)
-      .border({ width: { bottom: 1 }, color: $r('app.color.line') })
-      .backgroundColor($r('app.color.glass_surface')).backdropBlur(14)
+      .backgroundColor($r('app.color.canvas'))
+  }
+
+  @Builder
+  private floatingDock() {
+    Row({ space: 2 }) {
+      ForEach(DOCK_ITEMS, (item: MenuItem) => {
+        Button({ type: ButtonType.Normal }) {
+          Column({ space: 3 }) {
+            Image(item.icon).width(19).height(19).accessibilityLevel('no')
+              .fillColor(this.menuDestination() === item.destination ?
+                $r('app.color.accent') : $r('app.color.muted'))
+            Text(item.label).fontSize(11)
+              .fontWeight(this.menuDestination() === item.destination ? FontWeight.Bold : FontWeight.Medium)
+              .fontColor(this.menuDestination() === item.destination ?
+                $r('app.color.accent') : $r('app.color.muted'))
+          }.width('100%').padding({ top: 6, bottom: 6 }).justifyContent(FlexAlign.Center)
+        }.layoutWeight(1).padding(0).borderRadius(22)
+          .backgroundColor(this.menuDestination() === item.destination ?
+            $r('app.color.accent_soft') : Color.Transparent)
+          .accessibilityText(item.label + (this.menuDestination() === item.destination ? '，当前页面' : ''))
+          .enabled(!this.busy).onClick((): void => this.selectMenu(item.destination))
+      }, (item: MenuItem): string => String(item.destination))
+    }.width('100%').constraintSize({ maxWidth: 440 }).padding({ left: 8, right: 8, top: 5, bottom: 5 })
+      .borderRadius(28).backgroundColor($r('app.color.surface'))
+      .border({ width: 1, color: $r('app.color.glass_border') })
+      .shadow({ radius: 18, color: $r('app.color.shadow'), offsetY: 6 })
+      .margin({ left: 16, right: 16, bottom: 12 })
   }
 
   private menuDestination(): MenuDestination {
@@ -1104,66 +1145,6 @@ struct Index {
       return '任务详情';
     }
     return PAGE_TITLES[this.page];
-  }
-
-  @Builder
-  private menuGroup(items: MenuItem[]) {
-    ForEach(items, (item: MenuItem) => {
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 12 }) {
-          Image(item.icon).width(21).height(21).accessibilityLevel('no')
-            .fillColor(this.menuDestination() === item.destination ?
-              $r('app.color.sidebar_accent') : $r('app.color.sidebar_muted'))
-          Text(item.label).fontSize(16)
-            .fontWeight(this.menuDestination() === item.destination ? FontWeight.Bold : FontWeight.Medium)
-            .fontColor(this.menuDestination() === item.destination ?
-              $r('app.color.sidebar_accent') : $r('app.color.sidebar_ink'))
-            .layoutWeight(1).textAlign(TextAlign.Start)
-          if (this.menuDestination() === item.destination) {
-            Row().width(6).height(6).borderRadius(3).backgroundColor($r('app.color.sidebar_accent'))
-          }
-        }.width('100%').padding({ left: 12, right: 14, top: 14, bottom: 14 })
-      }.width('100%').padding(0).constraintSize({ minHeight: 48 }).borderRadius(Ui.controlRadius)
-        .backgroundColor(this.menuDestination() === item.destination ?
-          $r('app.color.sidebar_selected') : $r('app.color.sidebar_surface'))
-        .accessibilityText(item.label + (this.menuDestination() === item.destination ? '，当前页面' : ''))
-        .enabled(!this.busy).onClick((): void => this.selectMenu(item.destination))
-    }, (item: MenuItem): string => String(item.destination))
-  }
-
-  @Builder
-  private drawer() {
-    Row() {
-      Column({ space: 16 }) {
-        Row({ space: 8 }) {
-          Column({ space: 4 }) {
-            Text('学程').fontSize(24).fontWeight(FontWeight.Bold).fontColor($r('app.color.sidebar_ink'))
-            Text('个人学习与日程规划').fontSize(12).fontColor($r('app.color.sidebar_muted'))
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Button({ type: ButtonType.Normal }) {
-            Image($r('app.media.ui_close')).width(24).height(24)
-              .fillColor($r('app.color.sidebar_ink')).accessibilityLevel('no')
-          }.width(Ui.touch).height(Ui.touch).padding(0).borderRadius(Ui.controlRadius)
-            .backgroundColor($r('app.color.sidebar_selected'))
-            .accessibilityText('关闭功能菜单').onClick((): void => { this.drawerOpen = false; })
-        }.width('100%')
-        Divider().color($r('app.color.sidebar_line'))
-        Scroll() {
-          Column({ space: 6 }) {
-            Text('学习工作台').fontSize(13).fontColor($r('app.color.sidebar_muted')).padding({ top: 4, bottom: 8, left: 12 })
-            this.menuGroup(STUDY_MENU)
-            Text('专注与复盘').fontSize(13).fontColor($r('app.color.sidebar_muted')).padding({ top: 20, bottom: 8, left: 12 })
-            this.menuGroup(FOCUS_MENU)
-            Text('设置').fontSize(13).fontColor($r('app.color.sidebar_muted')).padding({ top: 20, bottom: 8, left: 12 })
-            this.menuGroup(SETTINGS_MENU)
-          }.width('100%').alignItems(HorizontalAlign.Start)
-        }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.Top)
-      }.width('82%').constraintSize({ maxWidth: 320 }).height('100%').padding(Ui.pad)
-        .borderRadius({ topRight: Ui.cardRadius, bottomRight: Ui.cardRadius })
-        .backgroundColor($r('app.color.sidebar_surface'))
-      Blank().layoutWeight(1).height('100%').accessibilityText('关闭功能菜单')
-        .onClick((): void => { this.drawerOpen = false; })
-    }.width('100%').height('100%').alignItems(VerticalAlign.Top)
   }
 
   @Builder
@@ -1641,19 +1622,18 @@ struct Index {
           }
         } })
       Row({ space: 6 }) {
-        Row().width(12).height(14).borderRadius(3).backgroundColor($r('app.color.course_0'))
-          .border({ width: 0.5, color: $r('app.color.accent') })
-        Text('课程').fontSize(Ui.caption).fontColor($r('app.color.ink'))
-        Row().width(12).height(14).borderRadius(3).margin({ left: 6 }).backgroundColor($r('app.color.accent'))
-        Text('学习安排').fontSize(Ui.caption).fontColor($r('app.color.ink'))
-        Row().width(8).height(8).borderRadius(4).margin({ left: 6 })
-          .border({ width: 1.2, color: $r('app.color.success') })
-        Text('空闲').fontSize(Ui.caption).fontColor($r('app.color.ink'))
+        Row().width(4).height(13).borderRadius(2).backgroundColor($r('app.color.task_accent_0'))
+        Text('课程').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+        Row().width(12).height(12).borderRadius(4).margin({ left: 6 }).backgroundColor($r('app.color.accent'))
+        Text('学习安排').fontSize(Ui.caption).fontColor($r('app.color.muted'))
+        Text('· 轻触空白格排程').fontSize(12).fontColor($r('app.color.muted')).margin({ left: 4 })
         Blank()
-        ActionButton({ label: this.plannerOpen ? '收起' : '排程', showIcon: true,
-          icon: $r('app.media.ui_next'), angle: this.plannerOpen ? -90 : 90, locked: this.busy,
+        ActionButton({ label: this.plannerOpen ? '收起' : 'AI 排程', showIcon: true,
+          primary: !this.plannerOpen,
+          icon: this.plannerOpen ? $r('app.media.ui_next') : $r('app.media.ui_plan'),
+          angle: this.plannerOpen ? -90 : 0, locked: this.busy,
           onTap: (): void => { this.plannerOpen = !this.plannerOpen; this.openAi = false; } })
-      }.width('100%')
+      }.width('100%').alignItems(VerticalAlign.Center)
       if (this.plannerOpen) {
         QwenPanel({ planMode: true, locked: this.busy, weekStart: this.week, planEpoch: this.planEpoch,
           buildQuery: (preferences: string): PlanQuery =>
@@ -1798,7 +1778,7 @@ struct Index {
   }
 
   build() {
-    Stack({ alignContent: Alignment.TopStart }) {
+    Stack({ alignContent: Alignment.Bottom }) {
       Column() {
         this.header()
         Scroll(this.scroller) {
@@ -1856,7 +1836,7 @@ struct Index {
                 } })
             }
           }.width('100%').constraintSize({ maxWidth: Ui.contentWidth })
-            .padding({ left: Ui.pad, right: Ui.pad, top: Ui.gap, bottom: 28 })
+            .padding({ left: Ui.pad, right: Ui.pad, top: 6, bottom: this.showDock() ? 98 : 28 })
         }.width('100%').layoutWeight(1).align(Alignment.Top)
           .onAreaChange((_old: Area, area: Area): void => { this.viewportHeight = Number(area.height); })
       }.height('100%').width('100%').backgroundColor($r('app.color.canvas'))
@@ -1864,13 +1844,8 @@ struct Index {
           height: 312, showClose: false, dragBar: false, backgroundColor: $r('app.color.surface'),
           onWillDismiss: (action: DismissSheetAction): void => { if (!this.busy) { action.dismiss(); } }
         })
-        .enabled(!this.drawerOpen).accessibilityLevel(this.drawerOpen ? 'no-hide-descendants' : 'auto')
-      if (this.drawerOpen) {
-        Button({ type: ButtonType.Normal }) {
-          Row().width('100%').height('100%')
-        }.width('100%').height('100%').borderRadius(0).backgroundColor($r('app.color.drawer_scrim'))
-          .accessibilityText('点击空白区域关闭菜单').onClick((): void => { this.drawerOpen = false; })
-        this.drawer()
+      if (this.showDock()) {
+        this.floatingDock()
       }
     }.height('100%').width('100%')
       .bindSheet($$this.editorOpen, this.editorSheet(), {

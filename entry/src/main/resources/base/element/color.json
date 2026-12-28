@@ -2,7 +2,7 @@
   "color": [
     {
       "name": "canvas",
-      "value": "#F2F5FA"
+      "value": "#F5F7FA"
     },
     {
       "name": "surface",
@@ -10,23 +10,27 @@
     },
     {
       "name": "field",
-      "value": "#EDF2F8"
+      "value": "#EEF2F7"
     },
     {
       "name": "line",
-      "value": "#DCE5EE"
+      "value": "#E2E8F0"
+    },
+    {
+      "name": "hairline",
+      "value": "#EDF2F7"
     },
     {
       "name": "ink",
-      "value": "#1B2E44"
+      "value": "#172033"
     },
     {
       "name": "muted",
-      "value": "#50657D"
+      "value": "#6B7A90"
     },
     {
       "name": "header",
-      "value": "#203E62"
+      "value": "#284B7A"
     },
     {
       "name": "header_ink",
@@ -34,67 +38,75 @@
     },
     {
       "name": "header_hint",
-      "value": "#E0EBFA"
+      "value": "#DCE9F8"
     },
     {
       "name": "accent",
-      "value": "#335F91"
+      "value": "#284B7A"
     },
     {
       "name": "on_accent",
       "value": "#FFFFFF"
     },
     {
+      "name": "warm",
+      "value": "#E07A3F"
+    },
+    {
+      "name": "warm_soft",
+      "value": "#FFF3EB"
+    },
+    {
       "name": "scheduled_surface",
-      "value": "#E4F4EF"
+      "value": "#E6F4F0"
     },
     {
       "name": "warning_surface",
-      "value": "#FFF1DC"
+      "value": "#FFF3EB"
     },
     {
       "name": "danger",
-      "value": "#A53836"
+      "value": "#B83B39"
     },
     {
       "name": "hero_end",
-      "value": "#3B6389"
+      "value": "#1B365C"
     },
     {
       "name": "course_0",
-      "value": "#CDE4FF"
+      "value": "#E4EEFA"
     },
     {
       "name": "course_1",
-      "value": "#C9EADF"
+      "value": "#E2F2EE"
     },
     {
       "name": "course_2",
-      "value": "#F7E5B6"
+      "value": "#FBF1DC"
     },
     {
       "name": "course_3",
-      "value": "#F5D2CA"
+      "value": "#FAEAE7"
     },
     {
       "name": "course_4",
-      "value": "#E0D5FA"
+      "value": "#EEE8FA"
     },
     {
       "name": "course_5",
-      "value": "#C7EAF0"
+      "value": "#E2F3F7"
     },
     {
       "name": "course_6",
-      "value": "#F3D3E4"
+      "value": "#F9E8F1"
     },
     {
       "name": "course_7",
-      "value": "#D3E9CB"
+      "value": "#E7F3E4"
     },
     {
       "name": "sidebar_surface",
-      "value": "#203E62"
+      "value": "#1B365C"
     },
     {
       "name": "sidebar_ink",
@@ -106,7 +118,7 @@
     },
     {
       "name": "sidebar_selected",
-      "value": "#3B6087"
+      "value": "#325686"
     },
     {
       "name": "sidebar_accent",
@@ -114,7 +126,7 @@
     },
     {
       "name": "sidebar_line",
-      "value": "#496889"
+      "value": "#416391"
     },
     {
       "name": "drawer_scrim",
@@ -122,7 +134,7 @@
     },
     {
       "name": "task_accent_0",
-      "value": "#3067A0"
+      "value": "#284B7A"
     },
     {
       "name": "task_accent_1",
@@ -130,55 +142,55 @@
     },
     {
       "name": "task_accent_2",
-      "value": "#885B15"
+      "value": "#B5781E"
     },
     {
       "name": "task_accent_3",
-      "value": "#A6463E"
+      "value": "#C25449"
     },
     {
       "name": "task_accent_4",
-      "value": "#7753A3"
+      "value": "#6F4CA3"
     },
     {
       "name": "task_accent_5",
-      "value": "#216B80"
+      "value": "#206F85"
     },
     {
       "name": "task_accent_6",
-      "value": "#A04371"
+      "value": "#A94978"
     },
     {
       "name": "task_accent_7",
-      "value": "#426E53"
+      "value": "#3F7352"
     },
     {
       "name": "glass_surface",
-      "value": "#EFFFFFFF"
+      "value": "#F7FFFFFF"
     },
     {
       "name": "glass_border",
-      "value": "#E1E8F1"
+      "value": "#E2E8F0"
     },
     {
       "name": "tomato",
-      "value": "#AE4936"
+      "value": "#E07A3F"
     },
     {
       "name": "tomato_soft",
-      "value": "#FBF0EE"
+      "value": "#FFF3EB"
     },
     {
       "name": "tomato_leaf",
-      "value": "#426E53"
+      "value": "#3F7352"
     },
     {
       "name": "accent_soft",
-      "value": "#E0ECFB"
+      "value": "#E7EFFA"
     },
     {
       "name": "success",
-      "value": "#21695B"
+      "value": "#206E5D"
     },
     {
       "name": "danger_surface",
@@ -186,11 +198,11 @@
     },
     {
       "name": "warning",
-      "value": "#865112"
+      "value": "#B55D1E"
     },
     {
       "name": "shadow",
-      "value": "#0A193B60"
+      "value": "#12172033"
     }
   ]
 }

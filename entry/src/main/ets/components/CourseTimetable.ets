@@ -15,6 +15,13 @@ export function courseColor(index: number = 0): Resource {
   return colors[index] ?? colors[0];
 }
 
+export function courseAccent(index: number = 0): Resource {
+  const colors: Resource[] = [$r('app.color.task_accent_0'), $r('app.color.task_accent_1'),
+    $r('app.color.task_accent_2'), $r('app.color.task_accent_3'), $r('app.color.task_accent_4'),
+    $r('app.color.task_accent_5'), $r('app.color.task_accent_6'), $r('app.color.task_accent_7')];
+  return colors[index] ?? colors[0];
+}
+
 @Component
 export struct CourseColorPicker {
   @Prop selected: number = 0;
@@ -159,26 +166,29 @@ export struct CourseTimetable {
   private courseBlock(item: CoursePlacement, origin: number) {
     Column() {
       Button({ type: ButtonType.Normal }) {
-        Column() {
-          if (this.tileHeight(item) >= 16 && this.tileWidth(item) >= 13) {
-            Text(this.tileTitle(item)).fontSize(this.tileWidth(item) >= 62 ? 14 : this.tileWidth(item) < 37 || this.tileHeight(item) < 32 ? 10.5 : 11.5)
-              .lineHeight(this.lineHeightFor(item) + 'vp').maxFontScale(1.12)
-              .fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-              .textAlign(TextAlign.Center).wordBreak(WordBreak.BREAK_ALL)
-              .maxLines(this.titleLines(item)).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          if (this.showTime(item)) {
-            Text(formatTime(item.start) + '–' + formatTime(item.end)).fontSize(11)
-              .fontColor($r('app.color.ink')).lineHeight('14vp').maxFontScale(1.1).maxLines(1)
-          }
-          if (this.showRoom(item)) {
-            Text(this.room(item.course.location)).fontSize(this.tileWidth(item) >= 62 ? 12 : 10)
-              .fontColor($r('app.color.ink')).lineHeight('14vp').maxFontScale(1.1).maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }.width('100%').padding({ left: 1, right: 1 })
-      }.width('100%').height(this.tileHeight(item)).padding(0)
-        .backgroundColor(courseColor(item.course.colorIndex)).borderRadius(this.tileWidth(item) >= 62 ? 10 : 6)
+        Row() {
+          Row().width(3).height('100%').backgroundColor(courseAccent(item.course.colorIndex))
+          Column() {
+            if (this.tileHeight(item) >= 16 && this.tileWidth(item) >= 13) {
+              Text(this.tileTitle(item)).fontSize(this.tileWidth(item) >= 62 ? 14 : this.tileWidth(item) < 37 || this.tileHeight(item) < 32 ? 10.5 : 11.5)
+                .lineHeight(this.lineHeightFor(item) + 'vp').maxFontScale(1.12)
+                .fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+                .textAlign(TextAlign.Center).wordBreak(WordBreak.BREAK_ALL)
+                .maxLines(this.titleLines(item)).textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            if (this.showTime(item)) {
+              Text(formatTime(item.start) + '–' + formatTime(item.end)).fontSize(11)
+                .fontColor($r('app.color.muted')).lineHeight('14vp').maxFontScale(1.1).maxLines(1)
+            }
+            if (this.showRoom(item)) {
+              Text(this.room(item.course.location)).fontSize(this.tileWidth(item) >= 62 ? 12 : 10)
+                .fontColor($r('app.color.muted')).lineHeight('14vp').maxFontScale(1.1).maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }.layoutWeight(1).height('100%').justifyContent(FlexAlign.Center).padding({ left: 2, right: 2 })
+        }.width('100%').height('100%')
+      }.width('100%').height(this.tileHeight(item)).padding(0).clip(true)
+        .backgroundColor(courseColor(item.course.colorIndex)).borderRadius(this.tileWidth(item) >= 62 ? 10 : 8)
         .accessibilityText(item.course.name + '，' + formatDate(item.course.start) + ' ' +
           formatTime(item.course.start) + '至' + formatTime(item.course.end) + ' ' +
           item.course.location + ' ' + (item.course.teacher ?? '') + '，点击编辑')
@@ -213,7 +223,7 @@ export struct CourseTimetable {
               .maxLines(Math.max(1, Math.floor((this.tileHeight(item) - (item.task.locked ? 14 : 2)) / 14)))
           }
         }.width('100%').padding({ left: 1, right: 1 })
-      }.width('100%').height(this.tileHeight(item)).padding(0).borderRadius(6)
+      }.width('100%').height(this.tileHeight(item)).padding(0).borderRadius(8)
         .backgroundColor($r('app.color.accent')).enabled(!this.busy)
         .accessibilityText((this.preview ? '预览，' : '') + '学习安排，' + item.task.name + '，' +
           formatDate(item.start) + ' ' + formatTime(item.start) + '至' + formatTime(item.end) +
@@ -227,13 +237,9 @@ export struct CourseTimetable {
   @Builder
   private hourCell(day: TimetableDay, hour: number) {
     Button({ type: ButtonType.Normal }) {
-      Row() {
-        if (day.freeHours.includes(hour)) {
-          Row().width(7).height(7).borderRadius(4).border({ width: 1.2, color: $r('app.color.success') })
-        }
-      }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+      Row().width('100%').height('100%')
     }.width('100%').height(this.hourHeight()).padding(0).borderRadius(0)
-      .border({ width: { top: 0.5 }, color: $r('app.color.line') })
+      .border({ width: { top: 0.5 }, color: $r('app.color.hairline') })
       .backgroundColor(Color.Transparent).enabled(!this.busy)
       .accessibilityText(formatDate(day.date) + ' ' + hour + ' 点' +
         (day.freeHours.includes(hour) ? '，空闲一小时，安排任务或新增课程' : '，新增课程'))
@@ -256,14 +262,14 @@ export struct CourseTimetable {
         Column({ space: 2 }) {
           Text(DAY_NAMES[$$.index]).fontSize(this.areaWidth >= 620 ? Ui.caption : 12).maxFontScale(1.15)
             .fontWeight(FontWeight.Medium).fontColor(this.currentDay($$.day.date) ?
-              $r('app.color.accent') : $r('app.color.muted')).maxLines(1)
+              $r('app.color.warm') : $r('app.color.muted')).maxLines(1)
           Text(formatDate($$.day.date).slice(-2)).fontSize(Ui.caption).maxFontScale(1.15)
             .fontWeight(FontWeight.Bold).textAlign(TextAlign.Center).width(24).height(24).borderRadius(12)
-            .fontColor(this.currentDay($$.day.date) ? $r('app.color.on_accent') : $r('app.color.ink'))
-            .backgroundColor(this.currentDay($$.day.date) ? $r('app.color.accent') : Color.Transparent)
+            .fontColor(this.currentDay($$.day.date) ? $r('app.color.header_ink') : $r('app.color.ink'))
+            .backgroundColor(this.currentDay($$.day.date) ? $r('app.color.warm') : Color.Transparent)
         }
       }.height(HEADER_HEIGHT).width('100%').padding(0).borderRadius(0).enabled(!this.busy)
-        .backgroundColor(this.currentDay($$.day.date) ? $r('app.color.accent_soft') : $r('app.color.field'))
+        .backgroundColor(this.currentDay($$.day.date) ? $r('app.color.warm_soft') : $r('app.color.canvas'))
         .accessibilityText(formatDate($$.day.date) + DAY_NAMES[$$.index] + '，查看当天日程和空闲时段')
         .bindMenu(this.dayMenu($$.day), { title: formatDate($$.day.date) + '  ' + DAY_NAMES[$$.index],
           backgroundColor: $r('app.color.surface'), borderRadius: Ui.controlRadius })
@@ -281,7 +287,7 @@ export struct CourseTimetable {
         }, (item: CoursePlacement): string => item.course.id + '/' + item.start + '/' + item.end)
       }.width('100%').height(($$.data.endHour - $$.data.startHour) * this.hourHeight()).clip(true)
         .backgroundColor(this.currentDay($$.day.date) ? $r('app.color.accent_soft') : Color.Transparent)
-        .border({ width: { left: 0.5 }, color: $r('app.color.line') })
+        .border({ width: { left: 0.5 }, color: $r('app.color.hairline') })
     }.layoutWeight(1)
   }
 
@@ -290,18 +296,18 @@ export struct CourseTimetable {
     Row() {
       Column() {
         Text('时间').fontSize(12).maxFontScale(1.15).fontColor($r('app.color.muted'))
-          .height(HEADER_HEIGHT).width('100%').textAlign(TextAlign.Center).backgroundColor($r('app.color.field'))
+          .height(HEADER_HEIGHT).width('100%').textAlign(TextAlign.Center).backgroundColor($r('app.color.canvas'))
         ForEach(this.hours($$.data), (hour: number) => {
           Column() {
             Text(formatTime(this.weekStart + hour * 60)).fontSize(this.areaWidth >= 620 ? 12 : 11)
               .maxFontScale(1.08).fontColor($r('app.color.muted')).maxLines(1).margin({ top: 3 })
-          }.width('100%').height(this.hourHeight()).border({ width: { top: 0.5 }, color: $r('app.color.line') })
+          }.width('100%').height(this.hourHeight()).border({ width: { top: 0.5 }, color: $r('app.color.hairline') })
         }, (hour: number): string => String(hour))
       }.width(this.axisWidth())
       ForEach($$.data.days, (day: TimetableDay, index: number) => {
         this.dayColumn({ day: day, data: $$.data, index: index })
       }, (day: TimetableDay): string => this.dayKey(day, $$.data))
-    }.alignItems(VerticalAlign.Top).width('100%').backgroundColor($r('app.color.glass_surface'))
+    }.alignItems(VerticalAlign.Top).width('100%').backgroundColor($r('app.color.surface'))
       .border({ width: 1, color: $r('app.color.line') }).borderRadius(Ui.cardRadius).clip(true)
   }
 
