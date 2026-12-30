@@ -120,7 +120,6 @@ struct Index {
   private previewRevision: number = 0;
   private previewPlanGeneration: number = 0;
   private scroller: Scroller = new Scroller();
-  @State drawerOpen: boolean = false;
   @State viewportHeight: number = 700;
   @State busy: boolean = false;
   @State ready: boolean = false;
@@ -188,10 +187,6 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.drawerOpen) {
-      this.drawerOpen = false;
-      return true;
-    }
     if (this.page === Page.AiSettings) {
       this.navigate(Page.Today);
       return true;
@@ -272,7 +267,6 @@ struct Index {
 
   private navigate(page: Page, openAi: boolean = false): void {
     this.openAi = openAi;
-    this.drawerOpen = false;
     this.manualOpen = false;
     if (this.page !== page) {
       this.editorOpen = false;
@@ -433,6 +427,10 @@ struct Index {
     if (!completed) {
       this.message('未能读回任务的完成状态，请重试。', true);
       return;
+    }
+    this.focusPlans = this.focusPlans.filter((item: FocusPlanState): boolean => item.taskId !== id);
+    if (this.focusTaskId === id) {
+      this.focusTaskId = 0;
     }
     this.completedList = true;
     this.detailId = 0;
@@ -688,7 +686,7 @@ struct Index {
       }
       await this.refreshAfterEdit(repository, success, reminderWarning);
     } catch (error) {
-      this.message('记录保存失败，请重试。', true);
+      this.message(error instanceof PlannerStateError ? error.message : '记录保存失败，请重试。', true);
       console.error(`Planner record save failed: ${(error as Error).message}`);
     } finally {
       this.busy = false;
@@ -727,10 +725,16 @@ struct Index {
     try {
       await repository.deleteRecord(kind, id);
       const warning = kind === RecordKind.Task ? await this.removeTaskReminder(id) : '';
+      if (kind === RecordKind.Task) {
+        this.focusPlans = this.focusPlans.filter((item: FocusPlanState): boolean => item.taskId !== id);
+        if (this.focusTaskId === id) {
+          this.focusTaskId = 0;
+        }
+      }
       this.detailId = 0;
       await this.refreshAfterEdit(repository, warning === '' ? '记录已删除。' : `记录已删除。${warning}`, warning !== '');
     } catch (error) {
-      this.message('记录删除失败，请重试。', true);
+      this.message(error instanceof PlannerStateError ? error.message : '记录删除失败，请重试。', true);
       console.error(`Planner record delete failed: ${(error as Error).message}`);
     } finally {
       this.busy = false;
@@ -971,7 +975,7 @@ struct Index {
     }
     await this.persistManualChange({ weekStart: plan.weekStart, scheduled: kept,
       unscheduled: plan.unscheduled.filter((entry: UnscheduledTask): boolean => entry.taskId !== item.taskId) },
-      '已移出这段安排，可以点空闲圆圈重新选择。');
+      '已移出这段安排，可以轻触课表空白格重新选择。');
   }
 
   private async persistManualChange(plan: PlanResult, success: string): Promise<void> {
@@ -1514,7 +1518,7 @@ struct Index {
           onTap: (): void => { this.saveRecord(); } })
       }.width('100%').padding({ left: Ui.pad, right: Ui.pad, top: 10, bottom: 16 })
     }.width('100%').constraintSize({ maxWidth: 640 }).height('100%')
-      .backgroundColor($r('app.color.glass_surface')).backdropBlur(18)
+      .backgroundColor($r('app.color.surface'))
   }
 
   @Builder
@@ -1795,6 +1799,7 @@ struct Index {
               }
             } else if (this.page === Page.Today) {
               TodayView({ snapshot: this.snapshot, nowMs: this.nowMs, busy: this.busy,
+                viewportHeight: this.viewportHeight,
                 onAiPlan: (): void => this.openWeek(true),
                 onAiTask: (): void => { this.navigate(Page.Tasks); this.newRecord(true); },
                 onAiReview: (): void => this.navigate(Page.Review, true),

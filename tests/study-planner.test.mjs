@@ -1860,4 +1860,111 @@ test('AI 专注拆解正确归整番茄时长、微步骤与纯文本兜底', as
     { recommendedMinutes: 15, encouragement: '', steps: ['打开题目与笔记', '列出核心公式', '完成前两道例题'] }
   );
   throws(() => parseFocusPlan('{"steps":[]}', 25), /未能拆解/);
+  throws(() => parseFocusPlan('{"encouragement":"加油"}', 25), /未能拆解/);
+  const { parseReviewSummary } = await import('../entry/src/main/ets/data/QwenService.ets');
+  throws(() => parseReviewSummary('{}'), /有效/);
+  throws(() => parseReviewSummary('{"headline":"","tips":[]}'), /有效/);
+  deepStrictEqual(
+    parseReviewSummary('{"headline":"","tips":["今晚先专注25分钟","保持节奏"],"quote":"稳步前进"}'),
+    { headline: '今晚先专注25分钟', tips: ['保持节奏'], quote: '稳步前进' }
+  );
+});
+
+test('AI 局部修改部分任务时，保留其他未修改任务的原有已保存时段且不被打乱', async () => {
+  const { comparePlanTimes } = await import('../entry/src/main/ets/logic/PlanChanges.ets');
+  const tue = '2026-11-10';
+  const wed = '2026-11-11';
+  const thu = '2026-11-12';
+  const fri = '2026-11-13';
+  const at = minute('08:30', tue) * MINUTE_MS;
+  const dueSun = minute('23:59', '2026-11-15');
+  const tMath = { id: 1, name: '高数模拟卷', deadline: dueSun, durationMinutes: 90, remainingMinutes: 90,
+    priority: Priority.High, allowSplit: true };
+  const tReport = { id: 2, name: '完善课设报告', deadline: dueSun, durationMinutes: 30, remainingMinutes: 30,
+    priority: Priority.Normal };
+  const tNet = { id: 3, name: '计算机网络', deadline: dueSun, durationMinutes: 60, remainingMinutes: 60,
+    priority: Priority.Normal };
+  const tTest = { id: 4, name: '软件测试用例', deadline: dueSun, durationMinutes: 60, remainingMinutes: 60,
+    priority: Priority.Normal };
+  const tEng = { id: 5, name: '英语词汇自测', deadline: dueSun, durationMinutes: 25, remainingMinutes: 25,
+    priority: Priority.Normal };
+
+  const savedPlan = {
+    weekStart: week,
+    scheduled: [
+      { taskId: 1, name: '高数模拟卷', durationMinutes: 60, start: minute('09:00', tue), end: minute('10:00', tue) },
+      { taskId: 2, name: '完善课设报告', durationMinutes: 30, start: minute('14:00', tue), end: minute('14:30', tue) },
+      { taskId: 3, name: '计算机网络', durationMinutes: 60, start: minute('09:00', wed), end: minute('10:00', wed) },
+      { taskId: 4, name: '软件测试用例', durationMinutes: 60, start: minute('09:00', fri), end: minute('10:00', fri) }
+    ],
+    unscheduled: []
+  };
+  const snap = { ...blankSnapshot(), tasks: [tMath, tReport, tNet, tTest, tEng], plan: savedPlan };
+  const query = buildPlanQuery(snap, week, at, '把高数模拟卷和英语词汇自测安排在周四上午，其他安排时间不变');
+  const payload = JSON.parse(query.payload);
+  // 请求体携带各任务现有时段 current，供模型感知已有安排
+  const reportInfo = payload.tasks.find((item) => item.name === '完善课设报告');
+  deepStrictEqual(reportInfo.current, ['2 14:00-14:30']);
+  const testInfo = payload.tasks.find((item) => item.name === '软件测试用例');
+  deepStrictEqual(testInfo.current, ['5 09:00-10:00']);
+
+  // 模型只返回要调整的「高数模拟卷」（补剩余1小时）和「英语词汇自测」，省略未修改任务
+  const mathN = payload.tasks.find((item) => item.name === '高数模拟卷').n;
+  const engN = payload.tasks.find((item) => item.name === '英语词汇自测').n;
+  const aiReply = JSON.stringify({
+    newTasks: [],
+    slots: [
+      { n: mathN, day: 4, start: '09:00', minutes: 60 },
+      { n: engN, day: 4, start: '10:00', minutes: 60 }
+    ]
+  });
+  const result = smartPreview(snap, week, at, query, aiReply);
+  const byId = (id) => result.plan.scheduled.filter((s) => s.taskId === id)
+    .map((s) => [formatDate(s.start), formatTime(s.start), formatTime(s.end)]);
+  // 未提及的 3 项原有安排分秒未动（包括 30 分钟的完善课设报告！）
+  deepStrictEqual(byId(2), [[tue, '14:00', '14:30']]);
+  deepStrictEqual(byId(3), [[wed, '09:00', '10:00']]);
+  deepStrictEqual(byId(4), [[fri, '09:00', '10:00']]);
+  // 高数模拟卷保留周二 09:00 并把剩余 30 分钟排入周四 09:00，英语词汇自测排入周四 10:00
+  deepStrictEqual(byId(1), [[tue, '09:00', '10:00'], [thu, '09:00', '10:00']]);
+  deepStrictEqual(byId(5), [[thu, '10:00', '11:00']]);
+  equal(result.summary.includes('保留 3 项原有安排'), true);
+
+  // 即使模型在回复中重复输出了未修改的 30 分钟任务（14:00-15:00），也应保持原 14:00-14:30 不变且不产生误报变化
+  const reportN = payload.tasks.find((item) => item.name === '完善课设报告').n;
+  const netN = payload.tasks.find((item) => item.name === '计算机网络').n;
+  const echoReply = JSON.stringify({
+    newTasks: [],
+    slots: [
+      { n: reportN, day: 2, start: '14:00', minutes: 60 },
+      { n: netN, day: 3, start: '09:00', minutes: 60 },
+      { n: engN, day: 4, start: '10:00', minutes: 60 }
+    ]
+  });
+  const echoResult = smartPreview(snap, week, at, query, echoReply);
+  const echoById = (id) => echoResult.plan.scheduled.filter((s) => s.taskId === id)
+    .map((s) => [formatDate(s.start), formatTime(s.start), formatTime(s.end)]);
+  deepStrictEqual(echoById(2), [[tue, '14:00', '14:30']]);
+  deepStrictEqual(echoById(3), [[wed, '09:00', '10:00']]);
+  deepStrictEqual(echoById(5), [[thu, '10:00', '11:00']]);
+  const diffs = comparePlanTimes(savedPlan, echoResult.plan);
+  equal(diffs.some((d) => d.taskId === 2 || d.taskId === 3 || d.taskId === 4), false);
+
+  // 对调两项任务时段时，两者互换成功，其他未提及任务保持原位
+  const swapQuery = buildPlanQuery(snap, week, at, '把计算机网络和软件测试用例的时段互换');
+  const swapPayload = JSON.parse(swapQuery.payload);
+  const swapNetN = swapPayload.tasks.find((item) => item.name === '计算机网络').n;
+  const swapTestN = swapPayload.tasks.find((item) => item.name === '软件测试用例').n;
+  const swapResult = smartPreview(snap, week, at, swapQuery, JSON.stringify({
+    newTasks: [],
+    slots: [
+      { n: swapNetN, day: 5, start: '09:00', minutes: 60 },
+      { n: swapTestN, day: 3, start: '09:00', minutes: 60 }
+    ]
+  }));
+  const swapById = (id) => swapResult.plan.scheduled.filter((s) => s.taskId === id)
+    .map((s) => [formatDate(s.start), formatTime(s.start), formatTime(s.end)]);
+  deepStrictEqual(swapById(3), [[fri, '09:00', '10:00']]);
+  deepStrictEqual(swapById(4), [[wed, '09:00', '10:00']]);
+  deepStrictEqual(swapById(2), [[tue, '14:00', '14:30']]);
 });

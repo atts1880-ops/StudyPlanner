@@ -85,7 +85,7 @@ export async function listQwenKeys(): Promise<KeyRow[]> {
 export async function readQwenKey(): Promise<string> {
   const list = await loadList();
   if (list.selected < 0) {
-    throw new Error('请先在侧边栏的「AI 配置」中保存密钥。');
+    throw new Error('请先在右上角的「AI 配置」中保存密钥。');
   }
   return list.keys[list.selected];
 }

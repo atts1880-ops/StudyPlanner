@@ -210,6 +210,192 @@ function reserveSuggestions(state: SchedulingState, suggestions: Map<number, Tim
   }
 }
 
+function overlapsAny(range: TimeRange, occupied: TimeRange[]): boolean {
+  return occupied.some((item: TimeRange): boolean => range.start < item.end && item.start < range.end);
+}
+
+function removeOverlappingHours(free: TimeRange[], blocked: TimeRange): TimeRange[] {
+  return free.filter((slot: TimeRange): boolean => blocked.end <= slot.start || blocked.start >= slot.end);
+}
+
+export function validSavedUnlockedByTask(courses: Course[], tasks: Task[], availability: Availability[],
+  weekStart: number, now: number, previousPlan: PlanResult | null,
+  alreadyScheduled: ScheduledTask[]): Map<number, ScheduledTask[]> {
+  const result = new Map<number, ScheduledTask[]>();
+  if (previousPlan === null || previousPlan.weekStart !== weekStart) {
+    return result;
+  }
+  const nowMinute = Math.ceil(now / MINUTE_MS);
+  const windowStart = Math.max(weekStart, nowMinute);
+  const windowEnd = weekStart + WEEK_MINUTES;
+  const clipped: TimeRange[] = [];
+  for (const range of availability) {
+    const start = Math.max(windowStart, range.start);
+    const end = Math.min(windowEnd, range.end);
+    if (start < end) {
+      clipped.push({ start: start, end: end });
+    }
+  }
+  let baseFree = mergeRanges(clipped);
+  for (const course of courses) {
+    baseFree = subtractRange(baseFree, course);
+  }
+
+  const byTask = new Map<number, ScheduledTask[]>();
+  const unlocked = previousPlan.scheduled.filter((segment: ScheduledTask): boolean => segment.locked !== true);
+  unlocked.sort((left: ScheduledTask, right: ScheduledTask): number => left.start - right.start);
+  for (const segment of unlocked) {
+    const list = byTask.get(segment.taskId) ?? [];
+    list.push(segment);
+    byTask.set(segment.taskId, list);
+  }
+
+  const lockedByTask = new Map<number, ScheduledTask[]>();
+  for (const segment of alreadyScheduled) {
+    const list = lockedByTask.get(segment.taskId) ?? [];
+    list.push(segment);
+    lockedByTask.set(segment.taskId, list);
+  }
+
+  for (const task of tasks) {
+    if (task.completedAt !== undefined && task.completedAt !== null) {
+      continue;
+    }
+    const candidates = byTask.get(task.id);
+    if (!candidates || candidates.length === 0) {
+      continue;
+    }
+    const lockedSegments = lockedByTask.get(task.id) ?? [];
+    const lockedDuration = lockedSegments.reduce((sum: number, seg: ScheduledTask): number =>
+      sum + (seg.end - seg.start), 0);
+    let remaining = (task.remainingMinutes ?? task.durationMinutes) - lockedDuration;
+    if (remaining <= 0) {
+      continue;
+    }
+    const kept: ScheduledTask[] = [];
+    for (const segment of candidates) {
+      const duration = segment.end - segment.start;
+      if (duration <= 0 || segment.start < nowMinute || segment.end > task.deadline ||
+        overlapsAny(segment, courses) || overlapsAny(segment, alreadyScheduled) || overlapsAny(segment, kept) ||
+        !baseFree.some((slot: TimeRange): boolean => slot.start <= segment.start && segment.end <= slot.end)) {
+        continue;
+      }
+      const hourlyBuffered = duration === 60 && segment.start % 60 === 0 && remaining > 0;
+      if (!hourlyBuffered && duration > remaining) {
+        continue;
+      }
+      kept.push({ taskId: task.id, name: task.name, durationMinutes: duration,
+        start: segment.start, end: segment.end });
+      remaining -= duration;
+      if (remaining <= 0) {
+        break;
+      }
+    }
+    if (kept.length === 0) {
+      continue;
+    }
+    if (task.allowSplit !== true) {
+      // Non-splittable tasks must remain intact and continuous with any locked segments.
+      const combined = lockedSegments.concat(kept).sort((a: ScheduledTask, b: ScheduledTask): number => a.start - b.start);
+      let continuous = true;
+      for (let i = 1; i < combined.length; i++) {
+        if (combined[i].start !== combined[i - 1].end) {
+          continuous = false;
+          break;
+        }
+      }
+      if (!continuous || remaining > 0) {
+        continue;
+      }
+    }
+    result.set(task.id, kept);
+  }
+  return result;
+}
+
+export function preserveSavedSegments(state: SchedulingState, savedByTask: Map<number, ScheduledTask[]>,
+  skipTaskIds: Set<number> = new Set<number>()): number {
+  let preservedTasks = 0;
+  for (const task of state.ordered) {
+    if (state.accepted.has(task.id) || skipTaskIds.has(task.id)) {
+      continue;
+    }
+    const remaining = (task.remainingMinutes ?? task.durationMinutes) - (state.lockedMinutes.get(task.id) ?? 0);
+    if (remaining <= 0) {
+      continue;
+    }
+    const segments = savedByTask.get(task.id);
+    if (!segments || segments.length === 0) {
+      continue;
+    }
+    if (segments.some((seg: ScheduledTask): boolean => overlapsAny(seg, state.result.scheduled))) {
+      continue;
+    }
+    let added = 0;
+    for (const seg of segments) {
+      state.result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: seg.end - seg.start,
+        start: seg.start, end: seg.end });
+      state.free = state.hourly ? removeOverlappingHours(state.free, seg) : subtractRange(state.free, seg);
+      added += seg.end - seg.start;
+    }
+    state.lockedMinutes.set(task.id, (state.lockedMinutes.get(task.id) ?? 0) + added);
+    preservedTasks++;
+  }
+  return preservedTasks;
+}
+
+export function applySuggestionsWithFallback(state: SchedulingState, suggestions: Map<number, TimeRange[]>,
+  savedByTask: Map<number, ScheduledTask[]>): void {
+  for (const task of state.ordered) {
+    const ranges = suggestions.get(task.id);
+    if (!ranges || ranges.length === 0) {
+      continue;
+    }
+    const remaining = (task.remainingMinutes ?? task.durationMinutes) - (state.lockedMinutes.get(task.id) ?? 0);
+    if (remaining <= 0) {
+      continue;
+    }
+    const fullSlots = selectHours(state.free, task, remaining, state.result.scheduled, ranges);
+    if (fullSlots.length > 0) {
+      for (const slot of fullSlots) {
+        state.result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: 60,
+          start: slot.start, end: slot.end });
+        state.free = subtractRange(state.free, slot);
+      }
+      state.accepted.add(task.id);
+      continue;
+    }
+    // For splittable tasks that already have valid saved segments, allow AI to place just the remaining hours.
+    const saved = savedByTask.get(task.id);
+    if (task.allowSplit === true && saved && saved.length > 0 &&
+      !saved.some((seg: ScheduledTask): boolean => overlapsAny(seg, state.result.scheduled) || overlapsAny(seg, ranges))) {
+      const savedDuration = saved.reduce((sum: number, seg: ScheduledTask): number => sum + (seg.end - seg.start), 0);
+      const afterSaved = remaining - savedDuration;
+      if (afterSaved > 0) {
+        let freeAfterSaved = state.free;
+        for (const seg of saved) {
+          freeAfterSaved = removeOverlappingHours(freeAfterSaved, seg);
+        }
+        const extraSlots = selectHours(freeAfterSaved, task, afterSaved, state.result.scheduled, ranges);
+        if (extraSlots.length > 0) {
+          for (const seg of saved) {
+            state.result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: seg.end - seg.start,
+              start: seg.start, end: seg.end });
+            state.free = removeOverlappingHours(state.free, seg);
+          }
+          state.lockedMinutes.set(task.id, (state.lockedMinutes.get(task.id) ?? 0) + savedDuration);
+          for (const slot of extraSlots) {
+            state.result.scheduled.push({ taskId: task.id, name: task.name, durationMinutes: 60,
+              start: slot.start, end: slot.end });
+            state.free = subtractRange(state.free, slot);
+          }
+          state.accepted.add(task.id);
+        }
+      }
+    }
+  }
+}
+
 /** weekStart is Monday midnight in Unix minutes. now is Unix milliseconds. */
 export function generatePlan(courses: Course[], tasks: Task[], availability: Availability[],
   weekStart: number, now: number, previousPlan: PlanResult | null = null): PlanResult {

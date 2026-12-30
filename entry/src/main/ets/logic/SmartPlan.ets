@@ -1,8 +1,9 @@
 import { Priority, TaskCategory } from '../model/PlannerModels';
-import type { PlannerSnapshot, PlanResult, Task, TimeRange, UnscheduledTask } from '../model/PlannerModels';
+import type { PlannerSnapshot, PlanResult, ScheduledTask, Task, TimeRange, UnscheduledTask } from '../model/PlannerModels';
 import { DAY_MINUTES, MINUTE_MS, WEEK_MINUTES, formatDate, formatTime, parseBeijing } from './BeijingTime';
 import { weekStudyWindows } from './FreeTime';
-import { finishSchedule, prepareSchedule } from './Scheduler';
+import { applySuggestionsWithFallback, finishSchedule, prepareSchedule, preserveSavedSegments,
+  validSavedUnlockedByTask } from './Scheduler';
 
 interface TaskInfo {
   n: number;
@@ -11,6 +12,7 @@ interface TaskInfo {
   deadline: string;
   priority: number;
   split: boolean;
+  current?: string[];
 }
 
 interface PlanInput {
@@ -63,7 +65,10 @@ export interface SmartPreview {
 const MAX_NEW_TASKS: number = 12;
 
 export function buildPlanQuery(snapshot: PlannerSnapshot, week: number, now: number, preferences: string): PlanQuery {
-  const state = prepareSchedule(snapshot.courses, snapshot.tasks, weekStudyWindows(week), week, now, snapshot.plan, true);
+  const windows = weekStudyWindows(week);
+  const state = prepareSchedule(snapshot.courses, snapshot.tasks, windows, week, now, snapshot.plan, true);
+  const savedByTask = validSavedUnlockedByTask(snapshot.courses, snapshot.tasks, windows, week, now,
+    snapshot.plan, state.result.scheduled);
   const ids: number[] = [];
   const tasks: TaskInfo[] = [];
   const free = state.free.map((slot: TimeRange): string =>
@@ -77,8 +82,14 @@ export function buildPlanQuery(snapshot: PlannerSnapshot, week: number, now: num
       continue;
     }
     ids.push(task.id);
-    tasks.push({ n: ids.length, name: task.name, hours: Math.ceil(minutes / 60), priority: task.priority,
-      deadline: formatDate(task.deadline) + ' ' + formatTime(task.deadline), split: task.allowSplit === true });
+    const info: TaskInfo = { n: ids.length, name: task.name, hours: Math.ceil(minutes / 60), priority: task.priority,
+      deadline: formatDate(task.deadline) + ' ' + formatTime(task.deadline), split: task.allowSplit === true };
+    const saved = savedByTask.get(task.id);
+    if (saved && saved.length > 0) {
+      info.current = saved.map((seg: ScheduledTask): string =>
+        String(1 + Math.floor((seg.start - week) / DAY_MINUTES)) + ' ' + formatTime(seg.start) + '-' + formatTime(seg.end));
+    }
+    tasks.push(info);
     if (ids.length === 24) {
       break;
     }
@@ -222,6 +233,32 @@ function parseAnswer(snapshot: PlannerSnapshot, query: PlanQuery, now: number, r
   return { newTasks: newTasks, suggestions: suggestions };
 }
 
+function coveredHours(ranges: TimeRange[]): number[] {
+  const hours = new Set<number>();
+  for (const range of ranges) {
+    const first = Math.floor(range.start / 60) * 60;
+    const last = Math.floor((range.end - 1) / 60) * 60;
+    for (let hour = first; hour <= last; hour += 60) {
+      hours.add(hour);
+    }
+  }
+  return Array.from(hours).sort((a: number, b: number): number => a - b);
+}
+
+function sameScheduledHours(saved: ScheduledTask[], suggested: TimeRange[]): boolean {
+  const savedHours = coveredHours(saved);
+  const suggestedHours = coveredHours(suggested);
+  if (savedHours.length === 0 || savedHours.length !== suggestedHours.length) {
+    return false;
+  }
+  for (let i = 0; i < savedHours.length; i++) {
+    if (savedHours[i] !== suggestedHours[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function smartPreview(snapshot: PlannerSnapshot, week: number, now: number, query: PlanQuery,
   response: string): SmartPreview {
   if (week !== query.week || snapshot.inputRevision !== query.revision || snapshot.planGeneration !== query.generation) {
@@ -234,23 +271,50 @@ export function smartPreview(snapshot: PlannerSnapshot, week: number, now: numbe
   const allTasks = snapshot.tasks.concat(parsed.newTasks);
   const windows = weekStudyWindows(week);
   const state = prepareSchedule(snapshot.courses, allTasks, windows, week, now, snapshot.plan, true);
-  const plan = finishSchedule(state, now, parsed.suggestions);
+  const savedByTask = validSavedUnlockedByTask(snapshot.courses, allTasks, windows, week, now,
+    snapshot.plan, state.result.scheduled);
+
+  // If AI echoed a task at the exact same hour(s) as its saved schedule, treat it as unchanged
+  // so exact sub-hour segments (e.g. 14:00-14:30) stay untouched with no false diff.
+  const activeSuggestions = new Map<number, TimeRange[]>();
+  const aiTargeted = new Set<number>();
+  parsed.suggestions.forEach((slots: TimeRange[], taskId: number): void => {
+    const saved = savedByTask.get(taskId);
+    if (saved !== undefined && sameScheduledHours(saved, slots)) {
+      return;
+    }
+    activeSuggestions.set(taskId, slots);
+    aiTargeted.add(taskId);
+  });
+
+  // Preserve unmentioned/unchanged existing appointments first so partial AI edits do not scramble other tasks.
+  let preservedCount = preserveSavedSegments(state, savedByTask, aiTargeted);
+  applySuggestionsWithFallback(state, activeSuggestions, savedByTask);
+  // If an AI suggestion for an existing task was rejected, keep its valid saved time instead of repacking it.
+  preservedCount += preserveSavedSegments(state, savedByTask);
+  const plan = finishSchedule(state, now);
+
   const newTaskPrefix = parsed.newTasks.length > 0 ?
     '已识别 ' + parsed.newTasks.length + ' 项新任务（确认保存后同步加入学习任务）。' : '';
+  const preservedHint = preservedCount > 0 ? '已保留 ' + preservedCount + ' 项原有安排，' : '';
   if (state.accepted.size === 0) {
     return { plan: plan, newTasks: parsed.newTasks,
-      summary: newTaskPrefix + '没有可采用的 AI 时段，已生成整点本地预览。' };
+      summary: newTaskPrefix + preservedHint + '没有可采用的 AI 时段，已生成整点本地预览。' };
   }
   // Do not trade a previously schedulable task for a soft time preference.
   if (plan.unscheduled.length > 0) {
-    const local = finishSchedule(prepareSchedule(snapshot.courses, allTasks, windows, week, now,
-      snapshot.plan, true), now);
+    const localState = prepareSchedule(snapshot.courses, allTasks, windows, week, now, snapshot.plan, true);
+    const localSaved = validSavedUnlockedByTask(snapshot.courses, allTasks, windows, week, now,
+      snapshot.plan, localState.result.scheduled);
+    const localPreserved = preserveSavedSegments(localState, localSaved);
+    const local = finishSchedule(localState, now);
     const missed = new Set<number>(local.unscheduled.map((task: UnscheduledTask): number => task.taskId));
     if (plan.unscheduled.some((task: UnscheduledTask): boolean => !missed.has(task.taskId))) {
+      const localHint = localPreserved > 0 ? '已保留 ' + localPreserved + ' 项原有安排，' : '';
       return { plan: local, newTasks: parsed.newTasks,
-        summary: newTaskPrefix + 'AI 建议会挤掉原本能安排的任务，已改用本地整点预览。' };
+        summary: newTaskPrefix + localHint + 'AI 建议会挤掉原本能安排的任务，已改用本地整点预览。' };
     }
   }
   return { plan: plan, newTasks: parsed.newTasks,
-    summary: newTaskPrefix + '已采纳 ' + state.accepted.size + ' 项 AI 建议，其余按本地规则处理。请核对偏好和时间。' };
+    summary: newTaskPrefix + '已采纳 ' + state.accepted.size + ' 项 AI 建议，' + preservedHint + '其余按本地规则处理。请核对偏好和时间。' };
 }

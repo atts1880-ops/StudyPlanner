@@ -199,6 +199,7 @@ export struct QwenPanel {
         Image($r('app.media.ui_review')).width(17).height(17).fillColor($r('app.color.accent')).accessibilityLevel('no')
         Text('AI 学习复盘').fontSize(Ui.body).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink')).layoutWeight(1)
         if (!this.waiting) {
+          ActionButton({ label: '示例', hint: '查看复盘示例', subdued: true, onTap: (): void => this.showExample() })
           if (this.totals === '') {
             Text('本周暂无记录').fontSize(Ui.caption).fontColor($r('app.color.muted'))
           } else if (this.reviewSummary !== null) {

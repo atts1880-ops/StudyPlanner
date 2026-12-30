@@ -1,5 +1,5 @@
 import type { Course, ScheduledTask, TimeRange } from '../model/PlannerModels';
-import { formatDate, formatTime, currentMinute } from '../logic/BeijingTime';
+import { formatDate, formatTime, MINUTE_MS } from '../logic/BeijingTime';
 import { COURSE_COLOR_NAMES, courseSlot, timetableData } from '../logic/Timetable';
 import type { TimetableData, TimetableDay, CoursePlacement, StudyPlacement, GridPlacement } from '../logic/Timetable';
 import { Ui } from './PlannerControls';
@@ -82,11 +82,12 @@ export struct CourseTimetable {
   }
 
   private currentDay(date: number): boolean {
-    return formatDate(date) === formatDate(currentMinute());
+    const nowMinute = Math.floor((this.nowMs > 0 ? this.nowMs : Date.now()) / MINUTE_MS);
+    return formatDate(date) === formatDate(nowMinute);
   }
 
   private dayKey(day: TimetableDay, data: TimetableData): string {
-    return day.date + '/' + data.startHour + '/' + data.endHour + '/' + day.items.map((item: CoursePlacement): string =>
+    return day.date + '/' + this.currentDay(day.date) + '/' + data.startHour + '/' + data.endHour + '/' + day.items.map((item: CoursePlacement): string =>
       item.course.id + '/' + item.course.name + '/' + item.start + '/' + item.end + '/' + item.course.location +
         '/' + item.course.teacher + '/' + item.course.colorIndex).join('|') + ':' + day.freeHours.join(',') +
       ':' + this.preview + ':' + day.study.map((item: StudyPlacement): string =>
@@ -265,7 +266,7 @@ export struct CourseTimetable {
               $r('app.color.warm') : $r('app.color.muted')).maxLines(1)
           Text(formatDate($$.day.date).slice(-2)).fontSize(Ui.caption).maxFontScale(1.15)
             .fontWeight(FontWeight.Bold).textAlign(TextAlign.Center).width(24).height(24).borderRadius(12)
-            .fontColor(this.currentDay($$.day.date) ? $r('app.color.header_ink') : $r('app.color.ink'))
+            .fontColor(this.currentDay($$.day.date) ? $r('app.color.on_accent') : $r('app.color.ink'))
             .backgroundColor(this.currentDay($$.day.date) ? $r('app.color.warm') : Color.Transparent)
         }
       }.height(HEADER_HEIGHT).width('100%').padding(0).borderRadius(0).enabled(!this.busy)
